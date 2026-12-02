@@ -1,8 +1,11 @@
 import { buildReferenceGraph, buildReferenceGraphSync } from "./build"
 import type { BundleOptions } from "./bundle"
 import type { DereferenceOptions } from "./dereference"
+import {
+  emitDereference,
+  normalizeDereferenceOptions,
+} from "./dereference-options"
 import { emitBundle } from "./emit-bundle"
-import { emitDereferenced } from "./emit-dereference"
 import type { RefErrorDetail, SourceMap } from "./errors"
 import type { ReferenceGraph } from "./graph"
 import { planBundle } from "./plan"
@@ -27,6 +30,7 @@ const makeBundler = (
   graph: ReferenceGraph,
   options: BundlerOptions,
 ): Bundler => {
+  const graphLiterals = normalizeDereferenceOptions(options).literals !== false
   const defaultPlan = planBundle(graph, options.definitions)
   return {
     graph,
@@ -37,8 +41,15 @@ const makeBundler = (
           : planBundle(graph, bundleOptions.definitions)
       return emitBundle(graph, plan, bundleOptions)
     },
-    dereference: (dereferenceOptions = options) =>
-      emitDereferenced(graph, dereferenceOptions),
+    dereference: (dereferenceOptions = options) => {
+      const opts = normalizeDereferenceOptions(dereferenceOptions)
+      if (opts.literals === false && graphLiterals) {
+        throw new TypeError(
+          "`literals` changes the reference graph: pass it to createBundler",
+        )
+      }
+      return emitDereference(graph, opts)
+    },
     errors: graph.errors,
     sourceMap: defaultPlan.sourceMap,
   }
@@ -54,6 +65,7 @@ export const createBundler = async (
     rules: options.rules,
     parallelCrawl: options.parallelCrawl,
     definitions: options.definitions,
+    literals: normalizeDereferenceOptions(options).literals,
   })
   return makeBundler(graph, options)
 }
@@ -77,6 +89,10 @@ export const dereferenceSync = (
   documents: Map<string, unknown>,
   options: DereferenceOptions = {},
 ): JsonNode => {
-  const graph = buildReferenceGraphSync(entry, documents)
-  return emitDereferenced(graph, options)
+  const opts = normalizeDereferenceOptions(options)
+  const graph = buildReferenceGraphSync(entry, documents, {
+    rules: opts.rules,
+    literals: opts.literals,
+  })
+  return emitDereference(graph, opts)
 }

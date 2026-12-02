@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0]
+
+### Highlights
+
+- **Cycles that keep the output small.** `cycles: "cut"` keeps every reference that lies on a cycle as written and resolves each target once into one shared object, so mutually recursive schemas are no longer expanded inside each other: on the Stripe API description the output has 2.5 million tree paths instead of more than 50 million.
+- **Decide what is emitted at a cycle.** `hooks.onCycle` receives a third `info` argument and may return `"keep"`, `"pointer"`, `"link"` or `{ value }` to replace the default at that site, in every mode; a hook that throws aborts the dereference.
+
+### New
+
+- `DereferenceOptions.cycles: "pointer" | "js" | "cut"` (default `"pointer"`, the 1.0.0 behaviour); `enableCircular: true` is the same as `cycles: "js"`.
+- `DereferenceOptions.literals: false` resolves `$ref` inside literal values (`enum`, `const`, Example `value`/`dataValue`, Link `parameters`/`requestBody`, OAuth `scopes`, AsyncAPI message `examples`) like any other reference, without replacing the rules.
+- `DereferenceOptions.rules`: `dereference` and `dereferenceSync` accept custom reference rules, as `createBundler` and `bundle` do.
+- `DereferenceOptions.failedTargets: "keep" | "raw"` (with `cycles: "cut"`): `"raw"` keeps a `$ref` that cannot be loaded as data, reports it once, and lets local pointers resolve through its own members.
+- `hooks.onCycle(ref, ctx, info)`: `info` is `{ kind, ref, site, target, pointer? }` with `kind` `"path"`, `"stem"`, `"ancestor"` or `"document"`; the return value is a `CycleDecision`. Hooks with the 1.0.0 signature keep working unchanged.
+- Types `CycleMode`, `CycleKind`, `CycleInfo`, `CycleDecision` and `FailedTargetMode`; `GraphOptions.literals`.
+- An unknown `cycles` or `failedTargets` value, or `cycles: "cut"` with `enableCircular: true`, throws a `TypeError`. `bundler.dereference({ literals: false })` throws a `TypeError` when the bundler was created without it: pass `literals` to `createBundler`.
+
 ## [1.0.0]
 
 Redesign of the resolution core around a reference graph: one phase loads documents and resolves every reference site to its target, a planner assigns deterministic definition slots, and two emitters produce the bundled or dereferenced document.
