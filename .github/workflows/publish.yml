@@ -1,0 +1,72 @@
+# Publishes the package to npm when a GitHub release is published.
+# The release tag must equal the version in package.json (e.g. tag "1.1.0" for version 1.1.0).
+# Requires the repository secret NPM_TOKEN (an npm automation or granular access token with publish rights).
+# A prerelease version (e.g. 1.2.0-beta.1) is published under the dist-tag "next", any other under "latest".
+
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Run every check and `npm publish --dry-run` without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+
+    steps:
+    - uses: actions/checkout@v5
+    - uses: pnpm/action-setup@v5
+    - uses: actions/setup-node@v5
+      with:
+        node-version: 24.x
+        cache: 'pnpm'
+        registry-url: 'https://registry.npmjs.org'
+
+    - name: Check that the release tag matches package.json
+      if: github.event_name == 'release'
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        version=$(node -p "require('./package.json').version")
+        if [ "${TAG#v}" != "$version" ]; then
+          echo "::error::Release tag $TAG does not match package.json version $version"
+          exit 1
+        fi
+
+    - run: pnpm install --frozen-lockfile
+    - run: pnpm lint
+    - run: pnpm typecheck
+    - run: pnpm build
+    - run: pnpm test
+
+    - name: Publish
+      env:
+        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+      run: |
+        version=$(node -p "require('./package.json').version")
+        case "$version" in
+          *-*) tag=next ;;
+          *) tag=latest ;;
+        esac
+        if [ "$DRY_RUN" = "true" ]; then
+          npm publish --dry-run --access public --tag "$tag"
+        else
+          npm publish --provenance --access public --tag "$tag"
+        fi
