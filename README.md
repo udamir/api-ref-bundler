@@ -16,7 +16,7 @@ This package provides utils to resolve all external/internal references in Json 
 - converts external references into internal, strictly RFC 6901-resolvable pointers (deterministic layout)
 - support full and partial dereference
 - support external '.md' references
-- support for all kinds of circularity
+- support for all kinds of circularity, with a choice of how cycles are emitted and a hook to decide per cycle
 - reference graph shared between `bundle` and `dereference` (`createBundler`), synchronous variants over pre-loaded documents
 - typed errors (`onError` detail, `RefResolveError`), source map of hoisted definitions
 - no concept of resolvers - you are in charge of the whole reading & path parsing process
@@ -94,17 +94,67 @@ interface DereferenceOptions {
   ignoreSibling?: boolean           // ignore $ref sibling content (same as siblingStrategy: "ignore")
   siblingStrategy?: "merge" | "allOf" | "override" | "ignore" // how $ref siblings are combined (default "merge")
   fullCrawl?: boolean               // hooks revisit shared (memoised) subtrees
-  enableCircular?: boolean          // convert circular $refs to JS object cycles
+  cycles?: "pointer" | "js" | "cut" // how a cycle is emitted (default "pointer"), see Cycles
+  enableCircular?: boolean          // same as cycles: "js"
+  literals?: boolean                // false: $ref is resolved inside literal values too (default true), see Literal values
+  failedTargets?: "keep" | "raw"    // cycles: "cut" only; "raw" keeps a failed $ref as data, see Cut mode
+  rules?: RefMapRules               // custom reference rules
   parallelCrawl?: boolean           // load the documents discovered in one wave concurrently
   hooks?: {
     onError?: (message: string, ctx: DereferenceContext, detail?: RefErrorDetail) => void // error hook
     onRef?: (ref: string, ctx: DereferenceContext) => void        // ref hook
     onCrawl?: (value: any, ctx: DereferenceContext) => void       // node crawl hook
     onExit?: (value: any, ctx: DereferenceContext) => void        // node crawl exit hook
-    onCycle?: (ref: string, ctx: DereferenceContext) => void      // cycle refs hook
+    onCycle?: (ref: string, ctx: DereferenceContext, info: CycleInfo) => CycleDecision | void // called once per cycle, see Cycles
   }
 }
 ```
+
+An unknown `cycles` or `failedTargets` value, or `cycles: "cut"` together with `enableCircular: true`, throws a `TypeError`.
+
+#### Cycles
+
+A reference whose substitution would never end is a cycle. `cycles` chooses what is emitted there:
+
+| `cycles` | Emitted at a cycle |
+|---|---|
+| `"pointer"` (default) | `{ $ref: "#/<output pointer>" }` to the copy being built higher up in the output |
+| `"js"` (`enableCircular: true`) | the copy itself, so the output contains JavaScript object cycles |
+| `"cut"` | the reference as written, and every target is one shared output object |
+
+In `"pointer"` and `"js"` mode a cycle is a target that is already being copied on the current path, so a group of schemas that reference each other is expanded again inside each of its members. On large specifications with many such groups the output tree becomes very large when it is walked (the Stripe API description: more than 50 million paths). `"cut"` keeps every reference that lies on a cycle, in both directions, and resolves each target once, so the output stays about the size of the input (Stripe: 2.5 million paths). In `"cut"` mode, a reference to the site itself or to one of its ancestors (including `#`) is kept too, and an external reference into a document that is already being resolved is kept with its `$ref` string as written in its own document.
+
+`hooks.onCycle(ref, ctx, info)` is called once per cycle in every mode. Crawling never continues below a cycle, whatever the hook returns. `info` is `{ kind, ref, site, target, pointer? }`: `kind` is `"path"` in `"pointer"` and `"js"` mode, and `"stem"` (the site lies inside a definition its target reaches), `"ancestor"` or `"document"` in `"cut"` mode; `info.ref` is the reference as written and `info.site.node` the input `$ref` node. The first argument `ref` is the output pointer of the copy in progress for kind `"path"` and the reference as written otherwise. The return value replaces the mode's default at that site:
+
+| Return | Emitted |
+|---|---|
+| nothing / `undefined` | the mode's default |
+| `"keep"` | the `$ref` node as written, siblings included |
+| `"pointer"` | `{ $ref: "#/<output pointer>" }` (in `"cut"` mode the same as `"keep"`) |
+| `"link"` | the target's output object, which makes a JavaScript cycle |
+| `{ value }` | `value` as is; it is not crawled, so a `$ref` inside it stays and no hook is called for it |
+
+A hook that throws aborts the call: `dereference` rejects and `dereferenceSync` throws with that error, which is a way to forbid recursive schemas. A pure `$ref` → `$ref` loop with no content and a reference that cannot be resolved are errors, reported through `onError`, not cycles.
+
+#### Cut mode
+
+```ts
+const resolved = await dereference("openapi.yaml", resolver, {
+  cycles: "cut",
+  literals: false,
+  siblingStrategy: "ignore",
+  failedTargets: "raw",
+})
+
+// with a shared graph, pass literals to createBundler: it changes the graph
+const bundler = await createBundler("openapi.yaml", resolver, { cycles: "cut", literals: false })
+const same = bundler.dereference()
+```
+
+- `failedTargets: "raw"`: when a referenced document cannot be loaded or a pointer is missing, the failing `{ $ref, ...siblings }` node stays in the output as data and is reported once through `onError`. A local pointer through that node resolves to its own members (`#/components/x/list` when `x` is `{ $ref: "./missing.yaml", list: [1] }`), and a reference to the node itself resolves to the node without a second report. With the default `"keep"`, every reference that depends on a failed target is kept as written and reported.
+- The content of a `$ref` node is not crawled: references among its siblings are not resolved, and a pointer through a `$ref` node returns the raw member.
+- The output shares objects with the input: a reference kept on a cycle is the input `$ref` node itself, and a subtree that contains no reference is returned as the input object. Do not change the output in place if the input must stay unchanged; the identity lets you tell kept references apart from resolved content (`onCycle` reports them too).
+- A pure `$ref` → `$ref` loop is kept as written and reported as `cycle-without-content`, as in the other modes.
 
 #### Sibling strategies
 
@@ -127,7 +177,7 @@ A base document that cannot be loaded, or an entry pointer that does not exist, 
 
 #### Literal values
 
-In OpenAPI, Swagger, AsyncAPI and JSON Schema documents, values that are data rather than document parts are copied as they are, even when they contain a `$ref` member: JSON Schema `const` and `enum`, OpenAPI Example Object `value` and `dataValue`, Link `parameters` and `requestBody`, OAuth flow `scopes` and AsyncAPI message `examples`. Such a `$ref` is not loaded and not reported. Annotations (`example`, `examples`, `default`) are resolved like any other location. Custom rules mark a location the same way with `{ literal: true }`; documents of an unknown type have no literal locations.
+In OpenAPI, Swagger, AsyncAPI and JSON Schema documents, values that are data rather than document parts are copied as they are, even when they contain a `$ref` member: JSON Schema `const` and `enum`, OpenAPI Example Object `value` and `dataValue`, Link `parameters` and `requestBody`, OAuth flow `scopes` and AsyncAPI message `examples`. Such a `$ref` is not loaded and not reported. Annotations (`example`, `examples`, `default`) are resolved like any other location. Custom rules mark a location the same way with `{ literal: true }`; documents of an unknown type have no literal locations. `literals: false` (in `dereference`, `dereferenceSync` and `createBundler`) turns every literal location off and keeps the rest of the rules: such a `$ref` is then loaded, resolved and reported like any other.
 
 ### Shared graph and synchronous variants
 
