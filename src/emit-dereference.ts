@@ -327,7 +327,35 @@ export const emitDereferenced = (
       if (active?.length) {
         const entry = active[0]
         if (hooks?.onCycle) {
-          hooks.onCycle(pointerOf(entry), uctx as DereferenceContext)
+          const pointer = pointerOf(entry)
+          const decision = hooks.onCycle(pointer, userCtx(ctx), {
+            kind: "path",
+            ref: cur.ref,
+            site: cur,
+            target,
+            pointer,
+          })
+          if (decision === "keep") {
+            const authored = cur.node ?? { $ref: cur.ref }
+            setOwn(ctx.node, ctx.key, authored)
+            completeEntries(started)
+            return { value: authored, assign: true, exit }
+          }
+          if (decision === "link") {
+            if (!combinedHere) {
+              return assign(outputOf(entry))
+            }
+            entry.patches.push({ node: ctx.node, key: ctx.key })
+            return finish(combinedHere, cur.document)
+          }
+          if (isObject(decision) && "value" in decision) {
+            setOwn(ctx.node, ctx.key, decision.value)
+            completeEntries(started)
+            return { value: decision.value, assign: true, exit }
+          }
+          if (decision === "pointer") {
+            return finish({ $ref: `#${pointer}`, ...siblings }, cur.document)
+          }
         }
         if (enableCircular) {
           if (!combinedHere) {

@@ -13,6 +13,8 @@ import { calcJsonType, isModernJsonSchema, parseRef } from "./utils"
 
 export interface GraphOptions {
   rules?: RefMapRules
+  /** false: no literal locations, `$ref` members are references everywhere */
+  literals?: boolean
   parallelCrawl?: boolean
   definitions?: { container?: DefinitionPointer }
 }
@@ -94,7 +96,7 @@ export const buildReferenceGraph = async (
   options: GraphOptions = {},
 ): Promise<ReferenceGraph> => {
   const loader = new DocumentLoader(resolver)
-  const builder = new GraphBuilder(loader)
+  const builder = new GraphBuilder(loader, options.literals !== false)
   const parsed = parseEntry(entry)
 
   let root: Resolution
@@ -140,7 +142,7 @@ export const buildReferenceGraphSync = (
 ): ReferenceGraph => {
   const source =
     documents instanceof Map ? new MapDocumentSource(documents) : documents
-  const builder = new GraphBuilder(source)
+  const builder = new GraphBuilder(source, options.literals !== false)
   const parsed = parseEntry(entry)
 
   const root = builder.walk(

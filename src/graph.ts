@@ -119,7 +119,10 @@ export class GraphBuilder {
   public rootDocument = ""
   public rootTokens: string[] = []
 
-  constructor(private source: DocumentSource) {}
+  constructor(
+    private source: DocumentSource,
+    private literals = true,
+  ) {}
 
   // ---------------------------------------------------------------------------
   // resolution
@@ -319,7 +322,7 @@ export class GraphBuilder {
       node,
       (ctx) => {
         const { value, key, parent } = ctx
-        if ((ctx.rules as RefMapRule | undefined)?.literal) {
+        if (this.literals && (ctx.rules as RefMapRule | undefined)?.literal) {
           if (isObject(value)) {
             this.literal.add(value)
           }
