@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test"
 import { mergeValues, setValueByPath } from "../src"
-import { stringifyJson } from "../src/utils"
+import { stringifyJson } from "../src/json"
 
 const nest = (n: number, leaf: unknown, key = "a") => {
   let value: unknown = leaf

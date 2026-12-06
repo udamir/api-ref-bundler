@@ -18,14 +18,9 @@ import {
   selectSiblings,
   siblingStrategyOf,
 } from "./siblings"
+import { stringifyJson } from "./json"
 import type { JsonNode } from "./types"
-import {
-  buildPointer,
-  mergeValues,
-  parseRef,
-  setOwn,
-  stringifyJson,
-} from "./utils"
+import { buildPointer, mergeValues, parseRef, setOwn } from "./utils"
 
 type Hooks = NonNullable<DereferenceOptions["hooks"]>
 type OutputNode = Record<string | number, unknown>
