@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0]
+
+### Highlights
+
+- **No depth limits.** `bundle`, `dereference` (every `cycles` mode), the synchronous variants and `RefResolver` no longer recurse along `$ref` chains, nesting or `$ref` siblings: a chain of 1 000 000 references, a chain through 1 000 000 documents and documents nested 1 000 000 levels deep resolve, where 1.1.0 threw `RangeError: Maximum call stack size exceeded` (from about 2 300 references in a chain, 1 050 in cut mode, 620 levels of a reference lattice in cut mode, 740 levels of nested `$ref` siblings).
+- **Linear time on long chains.** Each part of a `$ref` chain is resolved once: a chain of 100 000 definitions is bundled in 0.4 s and dereferenced in cut mode in 0.7 s; a document nested 100 000 levels deep is bundled in 0.13 s (1.1.0: 47 s).
+- **Faster and leaner on real documents.** On a corpus of 79 OpenAPI and AsyncAPI descriptions and 3 multi-file splits, compared with 1.1.0: `bundle` 17% faster, `dereference` 18% faster, `cycles: "cut"` 30–34% faster, with 38–46% less memory allocated; on the 11.6 MB GitHub description cut mode is 30% faster.
+- **Same output.** Outputs, hook calls and the reference graph are identical to 1.1.0 for every input 1.1.0 can process; the exceptions are inputs on which 1.1.0 never finished or overflowed the stack (see Fixes).
+
+### Fixes
+
+- `bundle` no longer runs out of memory when a target inlined at its first reference contains that same reference (for example an external document that refers back into the part that inlines it): the inner occurrence refers to the location where the target was inlined.
+- `dereference` with `cycles: "js"` (or an `onCycle` hook that returns `"link"`) no longer throws `RangeError` when the siblings of references on a cycle are merged into the cyclic output: the merge links back to the object it is building.
+- `mergeValues` and `setValueByPath` work on values of any depth.
+
+### Requirements
+
+- json-crawl 1.3.0 (was 1.2.0).
+
 ## [1.1.0]
 
 ### Highlights

@@ -22,6 +22,7 @@ This package provides utils to resolve all external/internal references in Json 
 - no concept of resolvers - you are in charge of the whole reading & path parsing process
 - no parser included - bring your own!
 - Typescript syntax support out of the box
+- no depth limits: `$ref` chains, nesting and sibling content of any depth resolve without recursion (tested to 1 000 000 levels)
 - No dependencies (apart from `json-crawl`), can be used in nodejs or browser
 
 ## Installation
@@ -254,6 +255,37 @@ Minimum time in ms, lower is better. Every library resolves the same documents f
 - Bundles differ in layout: api-ref-bundler and Redocly collect external definitions in `components`, json-schema-ref-parser inlines them at their first reference, Scalar collects them under `x-ext`.
 
 Full tables, more fixtures and the method: [bench/README.md](bench/README.md).
+
+### Compared with 1.1.0
+
+Minimum time in ms of the same call on the same parsed documents, each version in its own fresh processes (Node 26, Apple M5 Pro); the corpus is 79 OpenAPI and AsyncAPI descriptions plus the Stripe, Box and Twilio descriptions split into 747, 180 and 153 files. Outputs are identical.
+
+| task | 1.1.0 | 1.2.0 | change |
+|---|---|---|---|
+| bundle the corpus | 528 | 437 | −17% |
+| dereference the corpus | 460 | 378 | −18% |
+| dereference the corpus, `cycles: "cut"` (without the Stripe split, see below) | 402 | 267 | −34% |
+| bundle the 11.6 MB GitHub description | 68 | 58 | −15% |
+| dereference it, `cycles: "cut"` | 56 | 40 | −30% |
+| dereference the 7.7 MB EC2 description, `cycles: "cut"` | 102 | 72 | −30% |
+| bundle the Stripe split (747 files) | 29 | 26 | −12% |
+
+Memory allocated per pass over the corpus: bundle 1 065 → 617 MB, dereference 1 306 → 806 MB, cut mode 852 → 461 MB.
+
+### No depth limits
+
+Nothing recurses along `$ref` chains, nesting or `$ref` siblings, so the depth of a document is limited by memory only. Time is linear in the size of the input and the output:
+
+| input | 10 000 | 100 000 | 1 000 000 | 1.1.0 |
+|---|---|---|---|---|
+| chain of references between definitions, `bundle` | 37 ms | 0.39 s | 5.6 s | stack overflow from 2 300 |
+| the same chain, `dereference` `cycles: "cut"` | 62 ms | 0.71 s | 8.9 s | stack overflow from 1 050 |
+| chain through as many documents, `bundle` | 23 ms | 0.30 s | 3.4 s | stack overflow from 6 200 |
+| nesting with a reference at the bottom, `bundle` | 17 ms | 0.13 s | 1.3 s | 47 s at 100 000 (quadratic) |
+| nesting, `dereference` `cycles: "cut"` | 31 ms | 0.23 s | 3.0 s | stack overflow from 1 500 |
+| lattice: level i refers to level i+1 twice (2^n paths), `cycles: "cut"` | 0.11 s | 1.2 s | 20 s | stack overflow from 620 levels |
+
+Two shapes are quadratic because their result is: a reference with siblings nested in siblings at every level (each reference site carries its path, so the reference graph holds n²/2 path segments) and a pure `$ref` loop of n aliases without content (each of the n errors lists the n members of the loop). Cut mode across files keeps one output per document stack, as Spectral's resolver does: on documents whose files refer to each other in many ways (the Stripe split) the number of stacks explodes, in 1.1.0 (out of memory) as in 1.2.0.
 
 ## Contributing
 When contributing, keep in mind that it is an objective of `api-ref-bundler` to have no package dependencies. This may change in the future, but for now, no-dependencies.
