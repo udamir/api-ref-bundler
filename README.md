@@ -242,15 +242,15 @@ The public API is unchanged and additive; the output contract changed in the fol
 
 Minimum time in ms, lower is better (Node 26, Apple M5 Pro). Every library resolves the same documents from memory, and every output is checked before it is timed (no external reference left after a bundle, no `$ref` left after a dereference).
 
-| task | api-ref-bundler 1.2.0 | api-ref-bundler 1.1.0 | api-ref-bundler 0.5.1 | json-schema-ref-parser | @redocly/openapi-core | @stoplight/json-ref-resolver | @scalar/openapi-parser |
-|---|---|---|---|---|---|---|---|
-| bundle a 5.1 MB OpenAPI document (9 600 `$ref`s) | 63 | 77 | 647 | 521 | 165 | (no bundling) | 184 |
-| dereference it | 67 | 82 | 654 | 208 | 152 | 358 | 298 |
-| bundle a spec of 303 files | 3.4 | 3.8 | 23 | 18 | 5.4 | (no bundling) | 11 |
-| dereference it | 2.6 | 2.9 | 18 | 9.4 | 5.6 | 117 | 15 |
-| dereference 1 000 mutually recursive schemas (`enableCircular`) | 4.8 | 6.0 | 913 | fails (depth limit) | fails (stack overflow) | leaves the `$ref`s | 18 |
+| task | api-ref-bundler | json-schema-ref-parser | @redocly/openapi-core | @stoplight/json-ref-resolver | @scalar/openapi-parser |
+|---|---|---|---|---|---|
+| bundle a 5.1 MB OpenAPI document (9 600 `$ref`s) | 63 | 521 | 165 | (no bundling) | 184 |
+| dereference it | 67 | 208 | 152 | 358 | 298 |
+| bundle a spec of 303 files | 3.4 | 18 | 5.4 | (no bundling) | 11 |
+| dereference it | 2.6 | 9.4 | 5.6 | 117 | 15 |
+| dereference 1 000 mutually recursive schemas (`enableCircular`) | 4.8 | fails (depth limit) | fails (stack overflow) | leaves the `$ref`s | 18 |
 
-- api-ref-bundler is the fastest of the libraries measured in every task: 1.6–3.8× faster than the next one, 10–20% faster than 1.1.0, and 6–60× faster than 0.5.1 (190× on the cyclic document).
+- api-ref-bundler is the fastest of the libraries measured in every task: 1.6–3.8× faster than the next one.
 - It does not change the documents it is given; json-schema-ref-parser, @redocly/openapi-core and @scalar/openapi-parser do, so their timings exclude the copy a caller needs to keep the originals.
 - Bundles differ in layout: api-ref-bundler and Redocly collect external definitions in `components`, json-schema-ref-parser inlines them at their first reference, Scalar collects them under `x-ext`.
 
