@@ -2,7 +2,7 @@ import { isObject, type JsonPath } from "json-crawl"
 import { setOwn } from "./utils"
 
 /**
- * Thin adapters over json-crawl's `syncCrawl` (1.2, `lazyPath: true`): json-crawl does the iterative traversal, the
+ * Thin adapters over json-crawl's `syncCrawl` (1.3, `lazyPath: true`): json-crawl does the iterative traversal, the
  * per-node rule resolution, the parent of each node and its path, built only when read. On top of that the adapters
  * add the output containers of a clone and absolute paths for a traversal started inside another one (sibling layers,
  * definition slots, fullCrawl revisits): such a traversal receives the outer node's context (or a fixed path) as its
