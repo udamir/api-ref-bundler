@@ -30,6 +30,7 @@ const posixNormalize = (path: string, allowAboveRoot: boolean) => {
         ) {
           if (res.length > 2) {
             const lastSlashIndex = res.lastIndexOf("/")
+            /* v8 ignore else -- as in Node.js: `res` never ends with a separator here */
             if (lastSlashIndex !== res.length - 1) {
               if (lastSlashIndex === -1) {
                 res = ""

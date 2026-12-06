@@ -181,6 +181,16 @@ export const loadResultError = (
   return undefined
 }
 
+/** One pointer walk of `RefResolver.resolvePointer`. */
+interface TokenWalk {
+  documentId: string
+  tokens: string[]
+  sibling: object | undefined
+  i: number
+  value: unknown
+  started: boolean
+}
+
 /**
  * Ref-aware pointer resolver (public utility). Documents are loaded once; pointers may
  * traverse intermediate `$ref` nodes (siblings of those nodes are merged on the way).
@@ -220,55 +230,103 @@ export class RefResolver {
     return this.resolveTokens(documentId, tokens, sibling, new Set())
   }
 
+  /**
+   * Walks `tokens` in a document, following intermediate `$ref` nodes (their siblings merged into the value they
+   * lead to). The walks of nested references are frames on an explicit stack, so `$ref` chains of any length
+   * resolve without recursion.
+   */
   private async resolveTokens(
     documentId: string,
     tokens: string[],
     sibling: object | undefined,
     guard: Set<string>,
   ): Promise<ResolverPointer> {
-    const loaded = await this.loader.load(documentId)
-    if (loaded.kind !== "found") {
-      return { filePath: documentId, found: false }
+    const stack: TokenWalk[] = [
+      { documentId, tokens, sibling, i: 0, value: undefined, started: false },
+    ]
+    let result: ResolverPointer | undefined
+    while (true) {
+      const frame = stack[stack.length - 1]
+      result = await this.advanceTokens(frame, result, guard)
+      if (result === undefined) {
+        // a nested reference was pushed: walk it first
+        const value = frame.value as Record<string, unknown> & { $ref: string }
+        const { $ref, ...rest } = value
+        const ref = parseRef($ref, frame.documentId)
+        guard.add(ref.normalized)
+        stack.push({
+          documentId: ref.filePath,
+          tokens: ref.tokens as string[],
+          sibling: Object.keys(rest).length ? rest : undefined,
+          i: 0,
+          value: undefined,
+          started: false,
+        })
+        continue
+      }
+      stack.pop()
+      if (!stack.length) {
+        return result
+      }
     }
-    const data = loaded.value
+  }
 
-    if (typeof data === "string") {
-      return { filePath: documentId, value: data, found: true }
+  /**
+   * Continues one walk: its result, or `undefined` when the `$ref` node in `frame.value` has to be resolved first
+   * (`inner` is that resolution when the walk resumes).
+   */
+  private async advanceTokens(
+    frame: TokenWalk,
+    inner: ResolverPointer | undefined,
+    guard: Set<string>,
+  ): Promise<ResolverPointer | undefined> {
+    const { documentId, tokens } = frame
+    if (!frame.started) {
+      frame.started = true
+      const loaded = await this.loader.load(documentId)
+      if (loaded.kind !== "found") {
+        return { filePath: documentId, found: false }
+      }
+      if (typeof loaded.value === "string") {
+        return { filePath: documentId, value: loaded.value, found: true }
+      }
+      frame.value = loaded.value
     }
-
-    let value: unknown = data
-    for (let i = 0; i < tokens.length; i++) {
+    if (inner !== undefined) {
+      if (!inner.found) {
+        return { filePath: inner.filePath, found: false }
+      }
+      frame.value = inner.value
+      const step = walkTokens(frame.value, [tokens[frame.i]])
+      if (step.kind === "missing") {
+        return { filePath: documentId, found: false }
+      }
+      frame.value = step.value
+      frame.i++
+    }
+    for (; frame.i < tokens.length; frame.i++) {
+      const value = frame.value
       // follow an intermediate $ref node before consuming the next token
       if (
         isObject(value) &&
         !Array.isArray(value) &&
         typeof value.$ref === "string"
       ) {
-        const { $ref, ...rest } = value
-        const ref = parseRef($ref, documentId)
+        const ref = parseRef(value.$ref, documentId)
         if (!ref.tokens || guard.has(ref.normalized)) {
           return { filePath: documentId, found: false }
         }
-        guard.add(ref.normalized)
-        const inner = await this.resolveTokens(
-          ref.filePath,
-          ref.tokens,
-          Object.keys(rest).length ? rest : undefined,
-          guard,
-        )
-        if (!inner.found) {
-          return { filePath: inner.filePath, found: false }
-        }
-        value = inner.value
+        return undefined
       }
-      const step = walkTokens(value, [tokens[i]])
+      const step = walkTokens(value, [tokens[frame.i]])
       if (step.kind === "missing") {
         return { filePath: documentId, found: false }
       }
-      value = step.value
+      frame.value = step.value
     }
-
-    const merged = sibling ? mergeValues(value, sibling) : value
+    const merged = frame.sibling
+      ? mergeValues(frame.value, frame.sibling)
+      : frame.value
     return { filePath: documentId, value: merged as JsonNode, found: true }
   }
 

@@ -191,25 +191,89 @@ export const buildRef = (path: JsonPath, fileName = ""): string => {
 
 export const buildPointer = (path: JsonPath): string => encodeTokens(path)
 
-export const mergeValues = (value: unknown, patch: unknown) => {
+/** One merge step: an array concatenation, the patch itself, or a copy of `value` that `patch` still has to fill. */
+const mergeStep = (
+  value: unknown,
+  patch: unknown,
+): { result: unknown; fill: boolean } => {
   if (isArray(value) && Array.isArray(patch)) {
-    return isArray(patch) ? [...value, ...patch] : [...value]
-  } else if (isObject(value) && isObject(patch)) {
-    const result = { ...value }
-    for (const key of Object.keys(patch)) {
-      setOwn(
-        result,
-        key,
-        mergeValues(
-          Object.hasOwn(result, key) ? result[key] : undefined,
-          patch[key],
-        ),
-      )
-    }
-    return result
-  } else {
-    return patch
+    return { result: [...value, ...patch], fill: false }
   }
+  if (isObject(value) && isObject(patch)) {
+    return { result: { ...value }, fill: true }
+  }
+  return { result: patch, fill: false }
+}
+
+interface MergeTask {
+  result: Record<string, unknown>
+  value: object
+  patch: Record<string, unknown>
+  exit: boolean // the task is done: its pair leaves the path
+}
+
+/**
+ * Deep merge of `patch` into a copy of `value`: arrays are concatenated, objects merged key by key, anything else
+ * is replaced by the patch. Iterative: the depth of the values is not limited by the call stack. A pair of values
+ * met again inside its own merge (cyclic inputs) is merged into the result already being built for it.
+ */
+export const mergeValues = (value: unknown, patch: unknown) => {
+  const first = mergeStep(value, patch)
+  if (!first.fill) {
+    return first.result
+  }
+  const open = new Map<object, Map<unknown, Record<string, unknown>>>()
+  const tasks: MergeTask[] = [
+    {
+      result: first.result as Record<string, unknown>,
+      value: value as object,
+      patch: patch as Record<string, unknown>,
+      exit: false,
+    },
+  ]
+  while (tasks.length) {
+    const task = tasks.pop() as MergeTask
+    if (task.exit) {
+      open.get(task.value)?.delete(task.patch)
+      continue
+    }
+    let byPatch = open.get(task.value)
+    if (!byPatch) {
+      byPatch = new Map()
+      open.set(task.value, byPatch)
+    }
+    byPatch.set(task.patch, task.result)
+    tasks.push({ ...task, exit: true })
+    const { result, patch: source } = task
+    const keys = Object.keys(source)
+    const children: MergeTask[] = []
+    for (const key of keys) {
+      const own = Object.hasOwn(result, key) ? result[key] : undefined
+      const theirs = source[key]
+      const pending =
+        isObject(own) && isObject(theirs)
+          ? open.get(own)?.get(theirs)
+          : undefined
+      if (pending) {
+        setOwn(result, key, pending)
+        continue
+      }
+      const step = mergeStep(own, theirs)
+      setOwn(result, key, step.result)
+      if (step.fill) {
+        children.push({
+          result: step.result as Record<string, unknown>,
+          value: own as object,
+          patch: theirs as Record<string, unknown>,
+          exit: false,
+        })
+      }
+    }
+    for (let i = children.length - 1; i >= 0; i--) {
+      tasks.push(children[i])
+    }
+  }
+  return first.result
 }
 
 export const getValueByPath = (obj: object, path: JsonPath) => {
@@ -243,26 +307,127 @@ export const setValueByPath = (
   value: unknown,
   i = 0,
 ) => {
-  if (i >= path.length) {
-    return
-  }
-
-  const key = toPropertyKey(path[i])
-  if (isUnsafeKey(key)) {
-    return
-  }
-  if (i === path.length - 1) {
-    setOwn(obj, key, value)
-  } else {
-    const child = Object.hasOwn(obj, key) ? obj[key] : undefined
-    if (typeof child !== "object" || child === null) {
-      setOwn(obj, key, {})
+  let node = obj
+  for (let k = i; k < path.length; k++) {
+    const key = toPropertyKey(path[k])
+    if (isUnsafeKey(key)) {
+      return
     }
-    setValueByPath(
-      obj[key] as Record<string | number, unknown>,
-      path,
-      value,
-      i + 1,
-    )
+    if (k === path.length - 1) {
+      setOwn(node, key, value)
+      return
+    }
+    const child = Object.hasOwn(node, key) ? node[key] : undefined
+    if (typeof child !== "object" || child === null) {
+      setOwn(node, key, {})
+    }
+    node = node[key] as Record<string | number, unknown>
   }
+}
+
+type JsonFrame = {
+  holder: Record<string, unknown> | unknown[]
+  keys: string[] | undefined // undefined: an array
+  i: number
+  parts: string[]
+}
+
+/** `JSON.stringify` semantics for one value: `toJSON`, then what is not serialisable (`undefined` for a member). */
+const jsonValue = (key: string, raw: unknown): unknown => {
+  let value = raw
+  if (
+    isObject(value) &&
+    typeof (value as { toJSON?: unknown }).toJSON === "function"
+  ) {
+    value = (value as { toJSON: (key: string) => unknown }).toJSON(key)
+  }
+  // boxed primitives serialise as their value
+  if (
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof Boolean
+  ) {
+    value = value.valueOf()
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null
+  }
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  ) {
+    return undefined
+  }
+  if (typeof value === "bigint") {
+    return JSON.stringify(value) // throws the native TypeError
+  }
+  return value
+}
+
+/**
+ * `JSON.stringify(value)` without a depth limit: the native call, and an iterative equivalent when the value is
+ * nested too deeply for it (`RangeError`). Cyclic values throw the native `TypeError` in both.
+ */
+export const stringifyJson = (value: unknown): string | undefined => {
+  try {
+    return JSON.stringify(value)
+  } catch (error) {
+    if (!(error instanceof RangeError)) {
+      throw error
+    }
+  }
+  // the native call only gives up on a nested object
+  const root = jsonValue("", value) as object
+  const open = new Set<object>()
+  const frames: JsonFrame[] = []
+  const enter = (node: object) => {
+    if (open.has(node)) {
+      throw new TypeError("Converting circular structure to JSON")
+    }
+    open.add(node)
+    frames.push({
+      holder: node as Record<string, unknown>,
+      keys: Array.isArray(node) ? undefined : Object.keys(node),
+      i: 0,
+      parts: [],
+    })
+  }
+  enter(root)
+  let done = ""
+  while (frames.length) {
+    const frame = frames[frames.length - 1]
+    const { holder, keys } = frame
+    const length = keys ? keys.length : (holder as unknown[]).length
+    if (frame.i < length) {
+      const key = keys ? keys[frame.i] : String(frame.i)
+      frame.i++
+      const member = jsonValue(key, (holder as Record<string, unknown>)[key])
+      if (member === undefined && keys) {
+        continue
+      }
+      const prefix = keys ? `${JSON.stringify(key)}:` : ""
+      if (isObject(member)) {
+        frame.parts.push(prefix)
+        enter(member)
+        continue
+      }
+      frame.parts.push(
+        `${prefix}${member === undefined ? "null" : JSON.stringify(member)}`,
+      )
+      continue
+    }
+    frames.pop()
+    open.delete(holder)
+    const text = keys
+      ? `{${frame.parts.join(",")}}`
+      : `[${frame.parts.join(",")}]`
+    if (!frames.length) {
+      done = text
+      break
+    }
+    const parent = frames[frames.length - 1]
+    parent.parts[parent.parts.length - 1] += text
+  }
+  return done
 }

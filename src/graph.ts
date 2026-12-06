@@ -1,11 +1,9 @@
-import { isObject } from "json-crawl"
-import { walkTree } from "./crawl"
+import { isObject, syncCrawl } from "json-crawl"
 import type { RefErrorDetail } from "./errors"
-import { type ParsedRef, toKey } from "./ref"
+import { isArrayIndex, type ParsedRef, toKey } from "./ref"
 import type { DocumentSource } from "./resolver"
-import { walkTokens } from "./resolver"
 import type { DefinitionPointer, RefMapRule, RefMapRules } from "./types"
-import { mergeValues, parseRef, setOwn } from "./utils"
+import { isUnsafeKey, mergeValues, parseRef, setOwn } from "./utils"
 
 /** A location in a loaded document. */
 export interface SourceRef {
@@ -104,7 +102,103 @@ const siblingsOf = (
   return siblings
 }
 
-const SKIP = { skip: true }
+const DONE = { done: true }
+
+const START = 0
+const WALKING = 1
+/** `advance` needs the resolution of the `$ref` node in `frame.value`. */
+const CALL = Symbol("call")
+const MISSING = Symbol("missing")
+
+/** A suspended resolution: its stack (the top walk waits for a document) and its guard. */
+interface Continuation {
+  stack: WalkFrame[]
+  guard: Set<string>
+  useMemo: boolean
+  logged: number // memoised keys when it was suspended
+}
+
+/** One pointer walk on the resolution stack. */
+interface WalkFrame {
+  key: string | undefined // guard key of the reference this walk resolves (undefined: a top-level walk)
+  document: string
+  tokens: string[]
+  ref: string
+  collapse: boolean
+  state: typeof START | typeof WALKING
+  value: unknown
+  curDocument: string
+  location: string[]
+  owned: boolean // `location` was created by this walk (appending in place is safe)
+  canonical: boolean
+  crossed: boolean
+  i: number
+  siblings: Record<string, unknown> | null // siblings of the `$ref` node waiting for its resolution
+  hit: boolean // the guard was met somewhere below this walk
+}
+
+const openWalk = (
+  key: string | undefined,
+  document: string,
+  tokens: string[],
+  ref: string,
+  collapse: boolean,
+): WalkFrame => ({
+  key,
+  document,
+  tokens,
+  ref,
+  collapse,
+  state: START,
+  value: undefined,
+  curDocument: document,
+  location: [],
+  owned: true,
+  canonical: true,
+  crossed: false,
+  i: 0,
+  siblings: null,
+  hit: false,
+})
+
+const isWalkFrame = (value: Resolution | WalkFrame): value is WalkFrame =>
+  "collapse" in value
+
+/** Appends a token to the walk's location; a location shared with an inner result is copied first. */
+const appendToken = (frame: WalkFrame, token: string): void => {
+  if (!frame.owned) {
+    frame.location = frame.location.slice()
+    frame.owned = true
+  }
+  frame.location.push(token)
+}
+
+/** Continues the walk at the target an inner reference resolved to. */
+const followInner = (
+  frame: WalkFrame,
+  inner: Resolution & { kind: "found" },
+): void => {
+  frame.value = inner.value
+  frame.curDocument = inner.document
+  frame.location = inner.tokens
+  frame.owned = false
+  frame.canonical = frame.canonical && inner.canonical
+}
+
+/**
+ * One pointer token without following `$ref` nodes (as `walkTokens`): own properties only, array indexes
+ * `0 | [1-9][0-9]*` below the length.
+ */
+const childAt = (node: unknown, token: string): unknown => {
+  if (Array.isArray(node)) {
+    return isArrayIndex(token) && Number(token) < node.length
+      ? node[Number(token)]
+      : MISSING
+  }
+  return isObject(node) && !isUnsafeKey(token) && Object.hasOwn(node, token)
+    ? node[token]
+    : MISSING
+}
 
 export class GraphBuilder {
   public sites: Site[] = []
@@ -116,6 +210,11 @@ export class GraphBuilder {
   private literal = new WeakSet<object>()
   private unresolved: Site[] = []
   private parsed = new Map<string, Map<string, ParsedRef>>()
+  private memo = new Map<string, Resolution>() // reference key → resolution found without meeting the guard
+  private ownErrors = new Set<string>() // keys whose memoised error comes from their own walk
+  private suspended = new WeakMap<Resolution, Continuation>() // pending result → its stack
+  private waiting = new Map<Site, Continuation>() // site → the stack its resolution waits on
+  private memoLog: string[] = [] // memoised keys in insertion order
   public rootDocument = ""
   public rootTokens: string[] = []
 
@@ -151,6 +250,127 @@ export class GraphBuilder {
     guard: Set<string>,
     collapse: boolean,
   ): Resolution {
+    return this.run(undefined, fromDocument, ref, guard, collapse)
+  }
+
+  public walk(
+    document: string,
+    tokens: string[],
+    ref: string,
+    guard: Set<string>,
+    collapse: boolean,
+  ): Resolution {
+    return this.run(
+      openWalk(undefined, document, tokens, ref, collapse),
+      document,
+      ref,
+      guard,
+      collapse,
+    )
+  }
+
+  /**
+   * Resolution driver: the walk of a pointer and the `$ref` nodes it meets are frames on an explicit stack (no
+   * recursion along `$ref` chains). `first` is a top-level walk, or `undefined` to resolve `ref` from `fromDocument`.
+   *
+   * A reference resolved without meeting the guard anywhere below it is memoised by its key: such a result is the
+   * one a fresh guard gives, and every key on the stack is one without a memoised result, so it is valid under any
+   * guard built here. Callers that pass their own non-empty guard do not use the memo.
+   */
+  private run(
+    first: WalkFrame | undefined,
+    fromDocument: string,
+    ref: string,
+    guard: Set<string>,
+    collapse: boolean,
+  ): Resolution {
+    const useMemo = guard.size === 0
+    const stack: WalkFrame[] = []
+    if (first) {
+      stack.push(first)
+    } else {
+      const entered = this.enter(fromDocument, ref, guard, collapse, useMemo)
+      if (!isWalkFrame(entered)) {
+        return entered
+      }
+      stack.push(entered)
+    }
+    return this.drive(stack, guard, useMemo)
+  }
+
+  /**
+   * Runs the resolution stack to its end. When `suspend` is set (graph discovery), a walk that waits for a document
+   * keeps its stack as the continuation of the pending result, so the resolution resumes there once the document is
+   * loaded instead of walking the whole chain again (a chain through n documents loaded one by one cost n² hops).
+   */
+  private drive(
+    stack: WalkFrame[],
+    guard: Set<string>,
+    useMemo: boolean,
+    suspend = false,
+  ): Resolution {
+    let result: Resolution | undefined
+    while (true) {
+      const frame = stack[stack.length - 1]
+      const step = this.advance(frame, result)
+      result = undefined
+      if (step === CALL) {
+        const value = frame.value as Record<string, unknown> & { $ref: string }
+        const entered = this.enter(
+          frame.curDocument,
+          value.$ref,
+          guard,
+          true,
+          useMemo,
+        )
+        if (isWalkFrame(entered)) {
+          stack.push(entered)
+        } else {
+          if (entered.kind === "cycle") {
+            frame.hit = true
+          }
+          result = entered
+        }
+        continue
+      }
+      if (suspend && step.kind === "pending" && frame.state === START) {
+        this.suspended.set(step, {
+          stack,
+          guard,
+          useMemo,
+          logged: this.memoLog.length,
+        })
+        return step
+      }
+      stack.pop()
+      if (frame.key !== undefined) {
+        guard.delete(frame.key)
+        if (!frame.hit && step.kind !== "pending" && step.kind !== "cycle") {
+          this.memo.set(frame.key, step)
+          this.memoLog.push(frame.key)
+          if (step.kind === "error" && step.detail.tokens === frame.tokens) {
+            this.ownErrors.add(frame.key)
+          }
+        }
+      }
+      if (!stack.length) {
+        return step
+      }
+      if (frame.hit) {
+        stack[stack.length - 1].hit = true
+      }
+      result = step
+    }
+  }
+
+  /** Starts resolving `ref`: an immediate result, or the frame that walks it (its key added to the guard). */
+  private enter(
+    fromDocument: string,
+    ref: string,
+    guard: Set<string>,
+    collapse: boolean,
+    useMemo: boolean,
+  ): Resolution | WalkFrame {
     const parsed = this.parse(ref, fromDocument)
     if (!parsed.tokens) {
       return {
@@ -164,6 +384,28 @@ export class GraphBuilder {
       }
     }
     const key = parsed.key as string
+    if (useMemo && collapse) {
+      const known = this.memo.get(key)
+      if (known) {
+        // a fresh resolution builds its own location and error detail: hand out copies
+        if (known.kind === "found") {
+          return { ...known, tokens: known.tokens.slice() }
+        }
+        {
+          // only found results and errors are memoised
+          const detail = { ...(known as { detail: RefErrorDetail }).detail }
+          if (detail.type === "invalid-pointer") {
+            detail.tokens = [] // created afresh for each invalid pointer
+          }
+          if (this.ownErrors.has(key)) {
+            // the walk of this very reference failed: it reports the reference as written here
+            detail.ref = parsed.normalized
+            detail.tokens = parsed.tokens
+          }
+          return { kind: "error", detail }
+        }
+      }
+    }
     if (guard.has(key)) {
       return {
         kind: "cycle",
@@ -172,136 +414,160 @@ export class GraphBuilder {
       }
     }
     guard.add(key)
-    const result = this.walk(
+    return openWalk(
+      key,
       parsed.filePath,
       parsed.tokens,
       parsed.normalized,
-      guard,
       collapse,
     )
-    guard.delete(key)
-    return result
   }
 
-  public walk(
-    document: string,
-    tokens: string[],
-    ref: string,
-    guard: Set<string>,
-    collapse: boolean,
-  ): Resolution {
-    const loaded = this.source.get(document)
-    if (!loaded) {
-      return { kind: "pending", document }
-    }
-    if (loaded.kind === "missing") {
-      return {
-        kind: "error",
-        detail: { type: "missing", ref, document, tokens },
+  /**
+   * Runs a walk until it needs the resolution of a `$ref` node (`CALL`, the node is `frame.value`) or ends.
+   * `inner` is the resolution the walk waited for.
+   */
+  private advance(
+    frame: WalkFrame,
+    inner: Resolution | undefined,
+  ): Resolution | typeof CALL {
+    const { tokens, collapse } = frame
+    if (frame.state === START) {
+      frame.state = WALKING
+      const loaded = this.source.get(frame.document)
+      if (!loaded) {
+        frame.state = START // walked again once the document is loaded
+        return { kind: "pending", document: frame.document }
       }
-    }
-    if (loaded.kind === "error") {
-      return {
-        kind: "error",
-        detail: { type: "error", ref, document, tokens, cause: loaded.cause },
-      }
-    }
-
-    let value: unknown = loaded.value
-    if (typeof value === "string") {
-      // text documents (.md) are returned whole, whatever the fragment says
-      return {
-        kind: "found",
-        document,
-        tokens: [],
-        value,
-        canonical: true,
-        crossed: false,
-      }
-    }
-
-    let curDocument = document
-    let location: string[] = []
-    let canonical = true
-    let crossed = false
-    let i = 0
-
-    while (true) {
-      if (isRefNode(value) && (i < tokens.length || collapse)) {
-        const siblings = siblingsOf(value)
-        if (i === tokens.length && siblings) {
-          break // a `$ref` with content is a target of its own
+      if (loaded.kind === "missing") {
+        return {
+          kind: "error",
+          detail: {
+            type: "missing",
+            ref: frame.ref,
+            document: frame.document,
+            tokens,
+          },
         }
-        const inner = this.resolveRef(curDocument, value.$ref, guard, true)
+      }
+      if (loaded.kind === "error") {
+        return {
+          kind: "error",
+          detail: {
+            type: "error",
+            ref: frame.ref,
+            document: frame.document,
+            tokens,
+            cause: loaded.cause,
+          },
+        }
+      }
+      if (typeof loaded.value === "string") {
+        // text documents (.md) are returned whole, whatever the fragment says
+        return {
+          kind: "found",
+          document: frame.document,
+          tokens: [],
+          value: loaded.value,
+          canonical: true,
+          crossed: false,
+        }
+      }
+      frame.value = loaded.value
+    }
+
+    let resumed = inner
+    while (true) {
+      let value = frame.value
+      if (
+        resumed !== undefined ||
+        (isRefNode(value) && (frame.i < tokens.length || collapse))
+      ) {
+        let siblings: Record<string, unknown> | null
+        let res: Resolution
+        if (resumed === undefined) {
+          siblings = siblingsOf(value as Record<string, unknown>)
+          if (frame.i === tokens.length && siblings) {
+            break // a `$ref` with content is a target of its own
+          }
+          frame.siblings = siblings
+          return CALL
+        }
+        res = resumed
+        resumed = undefined
+        siblings = frame.siblings
+        frame.siblings = null
+        const i = frame.i
         if (
-          inner.kind === "cycle" &&
+          res.kind === "cycle" &&
           siblings &&
           i < tokens.length &&
           Object.hasOwn(siblings, tokens[i])
         ) {
           // the `$ref` leads back through this node (e.g. a root `$ref` into its own
           // `definitions`): the sibling member is the only content the token can address
-          value = siblings[tokens[i]]
-          location = [...location, tokens[i]]
-          i++
+          frame.value = siblings[tokens[i]]
+          appendToken(frame, tokens[i])
+          frame.i++
           continue
         }
-        if (inner.kind !== "found") {
-          return inner
+        if (res.kind !== "found") {
+          return res
         }
         if (i < tokens.length) {
-          crossed = true
+          frame.crossed = true
         }
         if (!siblings) {
-          value = inner.value
-          curDocument = inner.document
-          location = inner.tokens
-          canonical = canonical && inner.canonical
+          followInner(frame, res)
           continue
         }
         // `$ref` with siblings crossed on the way: mergeValues semantics
         const token = tokens[i]
         if (Object.hasOwn(siblings, token)) {
           const own = siblings[token]
-          const theirs = isObject(inner.value) ? inner.value[token] : undefined
+          const theirs = isObject(res.value) ? res.value[token] : undefined
           if (isObject(own) && isObject(theirs)) {
-            value = mergeValues(theirs, own)
-            canonical = false
+            frame.value = mergeValues(theirs, own)
+            frame.canonical = false
           } else {
-            value = own
+            frame.value = own
           }
-          location = [...location, token]
-          i++
+          appendToken(frame, token)
+          frame.i++
           continue
         }
-        value = inner.value
-        curDocument = inner.document
-        location = inner.tokens
-        canonical = canonical && inner.canonical
+        followInner(frame, res)
+        value = frame.value
       }
-      if (i >= tokens.length) {
+      if (frame.i >= tokens.length) {
         break
       }
       // walk one token at a time so intermediate `$ref` nodes are followed
-      const single = walkTokens(value, [tokens[i]])
-      if (single.kind === "missing") {
+      const token = tokens[frame.i]
+      const child = childAt(value, token)
+      if (child === MISSING) {
         return {
           kind: "error",
-          detail: { type: "missing", ref, document, tokens },
+          detail: {
+            type: "missing",
+            ref: frame.ref,
+            document: frame.document,
+            tokens,
+          },
         }
       }
-      value = single.value
-      location = [...location, tokens[i]]
-      i++
+      frame.value = child
+      appendToken(frame, token)
+      frame.i++
     }
 
     return {
       kind: "found",
-      document: curDocument,
-      tokens: location,
-      value,
-      canonical,
-      crossed,
+      document: frame.curDocument,
+      tokens: frame.location,
+      value: frame.value,
+      canonical: frame.canonical,
+      crossed: frame.crossed,
     }
   }
 
@@ -318,19 +584,21 @@ export class GraphBuilder {
       return
     }
     const wave = owner ? owner.wave + 1 : 0
-    walkTree<RefMapRule>(
+    // one reused context per crawl (json-crawl 1.3): nothing is allocated for nodes that are not reference sites
+    syncCrawl<object, RefMapRule>(
       node,
       (ctx) => {
-        const { value, key, parent } = ctx
-        if (this.literals && (ctx.rules as RefMapRule | undefined)?.literal) {
+        const value = ctx.value
+        const rules = ctx.rules as RefMapRule | undefined
+        if (this.literals && rules?.literal) {
           if (isObject(value)) {
             this.literal.add(value)
           }
-          return SKIP
+          return DONE
         }
         if (isObject(value)) {
           if (this.visited.has(value)) {
-            return SKIP
+            return DONE
           }
           this.visited.add(value)
           if (isRefNode(value)) {
@@ -351,19 +619,21 @@ export class GraphBuilder {
           }
           return undefined
         }
+        const parent = ctx.parent
         if (
           typeof value === "string" &&
           isObject(parent) &&
-          ctx.rules &&
-          (ctx.rules as RefMapRule).refs === "string"
+          rules &&
+          rules.refs === "string"
         ) {
+          const key = String(ctx.key) // a string site has a parent
           const site = this.createSite({
             kind: "string",
             owner,
             tokens: ctx.path.map(String),
             node: null,
             parent,
-            key: String(key),
+            key,
             ref: value,
             document,
             siblings: null,
@@ -375,11 +645,11 @@ export class GraphBuilder {
             byKey = new Map()
             this.stringSites.set(parent, byKey)
           }
-          byKey.set(String(key), site)
+          byKey.set(key, site)
         }
         return undefined
       },
-      rules,
+      { rules, reuseContext: true },
     )
   }
 
@@ -401,13 +671,58 @@ export class GraphBuilder {
   }
 
   private resolveSite(site: Site): Resolution {
-    return this.resolveRef(site.document, site.ref, new Set(), true)
+    const waiting = this.waiting.get(site)
+    if (waiting) {
+      this.waiting.delete(site)
+      // a key memoised meanwhile by another resolution may lie on the suspended stack: resolve afresh then
+      if (this.unchanged(waiting)) {
+        return this.keep(
+          site,
+          this.drive(waiting.stack, waiting.guard, waiting.useMemo, true),
+        )
+      }
+    }
+    const guard = new Set<string>()
+    const entered = this.enter(site.document, site.ref, guard, true, true)
+    if (!isWalkFrame(entered)) {
+      return entered
+    }
+    return this.keep(site, this.drive([entered], guard, true, true))
   }
 
-  private finalizeSite(site: Site, result: Resolution): void {
-    if (result.kind === "pending") {
-      return
+  /** No key on the suspended stack was memoised since it was suspended (checks the smaller of the two sets). */
+  private unchanged(waiting: Continuation): boolean {
+    const added = this.memoLog.length - waiting.logged
+    if (added <= waiting.guard.size) {
+      for (let i = waiting.logged; i < this.memoLog.length; i++) {
+        if (waiting.guard.has(this.memoLog[i])) {
+          return false
+        }
+      }
+      return true
     }
+    for (const key of waiting.guard) {
+      if (this.memo.has(key)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  /** Keeps the continuation of a pending resolution for the site. */
+  private keep(site: Site, result: Resolution): Resolution {
+    if (result.kind === "pending") {
+      // a pending result of a site resolution always comes with its stack
+      this.waiting.set(site, this.suspended.get(result) as Continuation)
+      this.suspended.delete(result)
+    }
+    return result
+  }
+
+  private finalizeSite(
+    site: Site,
+    result: Exclude<Resolution, { kind: "pending" }>,
+  ): void {
     if (result.kind === "error") {
       site.error = result.detail
       this.errors.push(result.detail)
@@ -425,9 +740,11 @@ export class GraphBuilder {
       return
     }
     if (!result.crossed) {
+      // a found reference has a valid pointer
       const parsed = this.parse(site.ref, site.document)
-      if (parsed.tokens) {
-        site.immediate = { document: parsed.filePath, tokens: parsed.tokens }
+      site.immediate = {
+        document: parsed.filePath,
+        tokens: parsed.tokens as string[],
       }
     }
     const key = result.canonical
@@ -486,13 +803,14 @@ export class GraphBuilder {
 
   /** Marks sites that still wait for documents (sync mode / emit time) as missing. */
   public failPending(): void {
+    this.waiting.clear()
     for (const site of this.unresolved) {
       const parsed = this.parse(site.ref, site.document)
       site.error = {
         type: "missing",
         ref: site.normalized,
         document: parsed.filePath,
-        tokens: parsed.tokens ?? [],
+        tokens: parsed.tokens as string[], // a pending reference has a valid pointer
       }
       this.errors.push(site.error)
     }

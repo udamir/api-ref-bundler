@@ -45,10 +45,11 @@ const rootError = (entry: string, root: Resolution): RefResolveError => {
       tokens: root.head.tokens,
     })
   }
+  // still pending once every document was asked for: the source does not have it
   return new RefResolveError({
     type: "missing",
     ref: entry,
-    document: root.kind === "pending" ? root.document : entry,
+    document: (root as { document: string }).document,
     tokens: [],
   })
 }
@@ -57,11 +58,8 @@ const completeGraph = (
   builder: GraphBuilder,
   entry: string,
   root: Resolution & { kind: "found" },
-  options: GraphOptions,
+  rules: RefMapRules | undefined,
 ): ReferenceGraph => {
-  const type = calcJsonType(root.value as Record<string, unknown>)
-  const rules =
-    options.rules ?? rulesFor(type, root.value, options.definitions?.container)
   const rootTarget = builder.targetFor(root.document, root.tokens)
   return builder.finish(
     entry,
@@ -131,7 +129,7 @@ export const buildReferenceGraph = async (
     await loader.loadAll(needed, !!options.parallelCrawl)
   }
 
-  return completeGraph(builder, entry, root, { ...options, rules })
+  return completeGraph(builder, entry, root, rules)
 }
 
 /** Phase 1 (sync) over pre-loaded documents keyed by canonical document id. */
@@ -163,5 +161,5 @@ export const buildReferenceGraphSync = (
   builder.crawl(null, root.value, root.document, rules)
   builder.step()
 
-  return completeGraph(builder, entry, root, { ...options, rules })
+  return completeGraph(builder, entry, root, rules)
 }
