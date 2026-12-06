@@ -358,22 +358,56 @@ export const emitCut = (
   // input as is (structural sharing); identity, no string keys
   const dirty = new WeakSet<object>()
   let complete = true
-  /** Marks the raw containers on the way to `base + tokens`; false when the location is not addressable. */
+  /**
+   * Marks the raw containers on the way to `base + tokens`; false when the location is not addressable. The walk
+   * along the base (the owner's location, shared by all its sites) is done once per owner.
+   */
+  const bases = new Map<
+    Target | null,
+    { cur: unknown; done: boolean | undefined }
+  >()
+  const walkBase = (
+    owner: Target | null,
+    document: string,
+    base: readonly string[],
+  ) => {
+    let known = bases.get(owner)
+    if (known) return known
+    let cur: unknown = graph.documentOf(document)
+    let done: boolean | undefined
+    for (let i = 0; i < base.length; i++) {
+      /* v8 ignore next -- a location of a site runs through containers to the site's node (an object) */
+      if (!isObject(cur)) {
+        done = true
+        break
+      }
+      dirty.add(cur)
+      if (!Object.hasOwn(cur, base[i])) {
+        done = false
+        break
+      }
+      cur = (cur as Record<string, unknown>)[base[i]]
+    }
+    known = { cur, done }
+    bases.set(owner, known)
+    return known
+  }
   const markDirty = (
+    owner: Target | null,
     document: string,
     base: readonly string[],
     tokens: readonly string[],
   ): boolean => {
-    let cur: unknown = graph.documentOf(document)
-    const length = base.length + tokens.length
+    const start = walkBase(owner, document, base)
+    if (start.done !== undefined) return start.done
+    let cur = start.cur
     for (let i = 0; ; i++) {
       /* v8 ignore next -- a location of a site runs through containers to the site's node (an object) */
       if (!isObject(cur)) return true
       dirty.add(cur)
-      if (i === length) return true
-      const t = i < base.length ? base[i] : tokens[i - base.length]
-      if (!Object.hasOwn(cur, t)) return false
-      cur = (cur as Record<string, unknown>)[t]
+      if (i === tokens.length) return true
+      if (!Object.hasOwn(cur, tokens[i])) return false
+      cur = (cur as Record<string, unknown>)[tokens[i]]
     }
   }
   for (const site of graph.sites) {
@@ -384,7 +418,7 @@ export const emitCut = (
       continue
     }
     const base = owner ? owner.tokens : graph.rootTokens
-    if (!markDirty(site.document, base, site.tokens)) {
+    if (!markDirty(owner, site.document, base, site.tokens)) {
       complete = false // not addressable structurally: disable sharing for safety
     }
     const parsed = parse(site.ref, site.document)

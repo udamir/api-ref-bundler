@@ -25,47 +25,6 @@ type OutputNode = Record<string | number, unknown>
 // oxlint-disable-next-line unicorn/no-new-array
 const sparseArray = (length: number): unknown[] => new Array(length)
 
-/**
- * Path of a node of a clone: parent-linked, built only when read. The root of a clone has no key and links to the
- * path of its base (the node of an outer clone it is emitted for) or holds a fixed base path.
- */
-interface PathNode {
-  parent: PathNode | undefined
-  key: string | number
-  root: boolean // the root of a clone: adds no key
-  base: JsonPath | undefined // a fixed base path (root of a clone started from a path)
-  depth: number
-}
-
-/** Materialises a path (a new array) iteratively, across nested clones. */
-const materialize = (node: PathNode): JsonPath => {
-  let base: PathNode | undefined = node
-  let count = 0
-  while (base && !base.base) {
-    if (!base.root) {
-      count++
-    }
-    base = base.parent
-  }
-  const prefix = base ? (base.base as JsonPath) : []
-  // oxlint-disable-next-line unicorn/no-new-array -- preallocated, filled by index
-  const path: JsonPath = new Array(prefix.length + count)
-  for (let i = 0; i < prefix.length; i++) {
-    path[i] = prefix[i]
-  }
-  let i = path.length
-  for (
-    let n: PathNode | undefined = node;
-    n !== base;
-    n = (n as PathNode).parent
-  ) {
-    if (!(n as PathNode).root) {
-      path[--i] = (n as PathNode).key
-    }
-  }
-  return path
-}
-
 export interface CloneContext<S> extends WalkBase {
   readonly value: unknown
   readonly key: string | number
@@ -96,6 +55,11 @@ export type CloneHook<S> = (
   ctx: CloneContext<S>,
 ) => CloneResult<S> | CloneStep<S, CloneResult<S> | undefined> | undefined
 
+/**
+ * The context of a visited node, which is also its path node: the path is parent-linked and built only when read.
+ * The root of a clone adds no key and links to the node of the outer clone it is emitted for, or holds a fixed base
+ * path.
+ */
 class CloneNode<S> implements CloneContext<S> {
   declare readonly value: unknown
   declare readonly key: string | number
@@ -103,7 +67,9 @@ class CloneNode<S> implements CloneContext<S> {
   declare readonly node: OutputNode
   declare readonly state: S
   declare readonly depth: number
-  readonly #path: PathNode
+  readonly #up: CloneNode<S> | undefined
+  readonly #root: boolean
+  readonly #base: JsonPath | undefined
 
   constructor(
     value: unknown,
@@ -111,23 +77,49 @@ class CloneNode<S> implements CloneContext<S> {
     parent: unknown,
     node: OutputNode,
     state: S,
-    path: PathNode,
+    up: CloneNode<S> | undefined,
+    root: boolean,
+    base: JsonPath | undefined,
+    depth: number,
   ) {
     this.value = value
     this.key = key
     this.parent = parent
     this.node = node
     this.state = state
-    this.depth = path.depth
-    this.#path = path
+    this.depth = depth
+    this.#up = up
+    this.#root = root
+    this.#base = base
   }
 
+  /** A new array, built iteratively across nested clones. */
   get path(): JsonPath {
-    return materialize(this.#path)
+    let base: CloneNode<S> | undefined = this
+    let count = 0
+    while (base && !base.#base) {
+      if (!base.#root) {
+        count++
+      }
+      base = base.#up
+    }
+    const prefix = base ? (base.#base as JsonPath) : []
+    // oxlint-disable-next-line unicorn/no-new-array -- preallocated, filled by index
+    const path: JsonPath = new Array(prefix.length + count)
+    for (let i = 0; i < prefix.length; i++) {
+      path[i] = prefix[i]
+    }
+    let i = path.length
+    for (let n = this as CloneNode<S>; n !== base; n = n.#up as CloneNode<S>) {
+      if (!n.#root) {
+        path[--i] = n.key
+      }
+    }
+    return path
   }
 
-  static pathNode<S>(ctx: CloneContext<S>): PathNode | undefined {
-    return ctx instanceof CloneNode ? ctx.#path : undefined
+  static is<S>(ctx: unknown): ctx is CloneNode<S> {
+    return ctx instanceof CloneNode
   }
 }
 
@@ -148,7 +140,7 @@ interface ContainerFrame<S> {
   out: OutputNode
   state: S
   exit: CloneResult<S>["exit"]
-  path: PathNode
+  ctx: CloneNode<S> // the container's node: parent path of its children
 }
 
 interface CloneFrame {
@@ -163,7 +155,6 @@ interface HookStepFrame<S> {
   ctx: CloneNode<S>
   out: OutputNode
   state: S
-  path: PathNode
 }
 
 interface ExitStepFrame<S> {
@@ -195,17 +186,6 @@ export const cloneTree = <S>(
 ): unknown => {
   const stack: Frame<S>[] = []
 
-  const rootPath = (from: WalkBase | undefined): PathNode => {
-    const parent = from && CloneNode.pathNode(from as CloneContext<S>)
-    return {
-      parent,
-      key: "",
-      root: true,
-      base: from && !parent ? from.path : undefined,
-      depth: from?.depth ?? 0,
-    }
-  }
-
   // Steps are pushed and driven by the loop below, never from here: nested sub-clones do not nest calls.
   const exitNow = (exit: CloneResult<S>["exit"]): void => {
     if (exit) {
@@ -221,7 +201,6 @@ export const cloneTree = <S>(
     ctx: CloneNode<S>,
     out: OutputNode,
     nodeState: S,
-    path: PathNode,
     result: CloneResult<S> | undefined,
   ): void => {
     const next = result && "value" in result ? result.value : ctx.value
@@ -245,20 +224,14 @@ export const cloneTree = <S>(
       out: container,
       state: result?.state ?? nodeState,
       exit: result?.exit,
-      path,
+      ctx,
     })
   }
 
-  const visit = (
-    value: unknown,
-    key: string | number,
-    parent: unknown,
-    out: OutputNode,
-    nodeState: S,
-    path: PathNode,
-  ): void => {
-    const ctx = new CloneNode<S>(value, key, parent, out, nodeState, path)
+  const visit = (ctx: CloneNode<S>): void => {
     const result = hook(ctx)
+    const out = ctx.node
+    const nodeState = ctx.state
     if (isStep<S, CloneResult<S> | undefined>(result)) {
       stack.push({
         kind: HOOK_STEP,
@@ -267,11 +240,10 @@ export const cloneTree = <S>(
         ctx,
         out,
         state: nodeState,
-        path,
       })
       return
     }
-    apply(ctx, out, nodeState, path, result)
+    apply(ctx, out, nodeState, result)
   }
 
   const startClone = (
@@ -281,7 +253,20 @@ export const cloneTree = <S>(
   ): void => {
     const holder: OutputNode = {}
     stack.push({ kind: CLONE, holder })
-    visit(cloneRoot, "#", undefined, holder, cloneState, rootPath(from))
+    const up = CloneNode.is<S>(from) ? from : undefined
+    visit(
+      new CloneNode<S>(
+        cloneRoot,
+        "#",
+        undefined,
+        holder,
+        cloneState,
+        up,
+        true,
+        from && !up ? from.path : undefined,
+        from?.depth ?? 0,
+      ),
+    )
   }
 
   startClone(root, state, base)
@@ -304,14 +289,20 @@ export const cloneTree = <S>(
         }
       }
       if (key !== undefined) {
-        const parentPath = frame.path
-        visit(src[key], key, src, frame.out, frame.state, {
-          parent: parentPath,
-          key,
-          root: false,
-          base: undefined,
-          depth: parentPath.depth + 1,
-        })
+        const up = frame.ctx
+        visit(
+          new CloneNode<S>(
+            src[key],
+            key,
+            src,
+            frame.out,
+            frame.state,
+            up,
+            false,
+            undefined,
+            up.depth + 1,
+          ),
+        )
       } else {
         stack.pop()
         exitNow(frame.exit)
@@ -337,7 +328,6 @@ export const cloneTree = <S>(
             frame.ctx,
             frame.out,
             frame.state,
-            frame.path,
             r.value as CloneResult<S> | undefined,
           )
         }

@@ -132,7 +132,7 @@ export const emitBundle = (
       if (site) {
         return handleSite(site, ctx, uctx, exit)
       }
-      return { exit }
+      return exit && { exit }
     }
 
     if (typeof value === "string" && isObject(ctx.parent)) {
@@ -144,7 +144,7 @@ export const emitBundle = (
         }
       }
     }
-    return { exit }
+    return exit && { exit }
   }
 
   const handleSite = (

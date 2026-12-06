@@ -205,7 +205,7 @@ export const emitDereferenced = (
     rootVisited = true
 
     if (state.literal) {
-      return { exit } // data: copied as is
+      return exit && { exit } // data: copied as is
     }
     if (isObject(value) && graph.isLiteral(value)) {
       return { state: { ...state, literal: true }, exit }
@@ -229,9 +229,9 @@ export const emitDereferenced = (
           },
         }
       }
-      return { exit }
+      return exit && { exit }
     }
-    return { exit }
+    return exit && { exit }
   }
 
   const handleSite = (
