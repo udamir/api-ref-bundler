@@ -81,6 +81,29 @@ describe("targets merged on the way", () => {
     ])
   })
 
+  it("starts at a merged location missing from the raw document", async () => {
+    const docs = {
+      "/main.json": {
+        b: { $ref: "#/c", properties: { p: { description: "own" } } },
+        c: {
+          properties: {
+            p: { properties: { x: { $ref: "#/d" }, y: { $ref: "#/d" } } },
+          },
+        },
+        d: { type: "string" },
+      },
+    }
+    expect(
+      await dereference(
+        "/main.json#/b/properties/p/properties",
+        resolverOf(docs),
+        {
+          cycles: "cut",
+        },
+      ),
+    ).toEqual({ x: { type: "string" }, y: { type: "string" } })
+  })
+
   it("starts at a merged entry pointer", async () => {
     const out = await dereference(
       "/main.json#/b/properties/p",

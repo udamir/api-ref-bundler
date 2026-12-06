@@ -95,7 +95,11 @@ class CloneNode<S> implements CloneContext<S> {
 
   /** A new array, built iteratively across nested clones. */
   get path(): JsonPath {
-    let base: CloneNode<S> | undefined = this
+    return CloneNode.pathOf(this)
+  }
+
+  static pathOf<S>(node: CloneNode<S>): JsonPath {
+    let base: CloneNode<S> | undefined = node
     let count = 0
     while (base && !base.#base) {
       if (!base.#root) {
@@ -110,7 +114,7 @@ class CloneNode<S> implements CloneContext<S> {
       path[i] = prefix[i]
     }
     let i = path.length
-    for (let n = this as CloneNode<S>; n !== base; n = n.#up as CloneNode<S>) {
+    for (let n = node; n !== base; n = n.#up as CloneNode<S>) {
       if (!n.#root) {
         path[--i] = n.key
       }
