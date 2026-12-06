@@ -240,52 +240,21 @@ The public API is unchanged and additive; the output contract changed in the fol
 
 ## Performance
 
-Minimum time in ms, lower is better. Every library resolves the same documents from memory, and every output is checked before it is timed (no external reference left after a bundle, no `$ref` left after a dereference).
+Minimum time in ms, lower is better (Node 26, Apple M5 Pro). Every library resolves the same documents from memory, and every output is checked before it is timed (no external reference left after a bundle, no `$ref` left after a dereference).
 
-| task | api-ref-bundler | api-ref-bundler 0.5.1 | json-schema-ref-parser | @redocly/openapi-core | @stoplight/json-ref-resolver | @scalar/openapi-parser |
-|---|---|---|---|---|---|---|
-| bundle a 5.1 MB OpenAPI document (9 600 `$ref`s) | 231 | 2 320 | 1 240 | 417 | (no bundling) | 367 |
-| dereference it | 227 | 2 130 | 640 | 438 | 1 220 | 798 |
-| bundle a spec of 303 files | 13 | 80 | 64 | 17 | (no bundling) | 35 |
-| dereference it | 7.9 | 59 | 36 | 21 | 367 | 61 |
-| dereference 1 000 mutually recursive schemas (`enableCircular`) | 17 | 3 330 | fails (depth limit) | fails (stack overflow) | leaves the `$ref`s | 59 |
+| task | api-ref-bundler 1.2.0 | api-ref-bundler 1.1.0 | api-ref-bundler 0.5.1 | json-schema-ref-parser | @redocly/openapi-core | @stoplight/json-ref-resolver | @scalar/openapi-parser |
+|---|---|---|---|---|---|---|---|
+| bundle a 5.1 MB OpenAPI document (9 600 `$ref`s) | 63 | 77 | 647 | 521 | 165 | (no bundling) | 184 |
+| dereference it | 67 | 82 | 654 | 208 | 152 | 358 | 298 |
+| bundle a spec of 303 files | 3.4 | 3.8 | 23 | 18 | 5.4 | (no bundling) | 11 |
+| dereference it | 2.6 | 2.9 | 18 | 9.4 | 5.6 | 117 | 15 |
+| dereference 1 000 mutually recursive schemas (`enableCircular`) | 4.8 | 6.0 | 913 | fails (depth limit) | fails (stack overflow) | leaves the `$ref`s | 18 |
 
-- api-ref-bundler is the fastest of the libraries measured in every task: 1.3–3.6× faster than the next one, and 5–36× faster than 0.5.1 (200× on the cyclic document).
+- api-ref-bundler is the fastest of the libraries measured in every task: 1.6–3.8× faster than the next one, 10–20% faster than 1.1.0, and 6–60× faster than 0.5.1 (190× on the cyclic document).
 - It does not change the documents it is given; json-schema-ref-parser, @redocly/openapi-core and @scalar/openapi-parser do, so their timings exclude the copy a caller needs to keep the originals.
 - Bundles differ in layout: api-ref-bundler and Redocly collect external definitions in `components`, json-schema-ref-parser inlines them at their first reference, Scalar collects them under `x-ext`.
 
 Full tables, more fixtures and the method: [bench/README.md](bench/README.md).
-
-### Compared with 1.1.0
-
-Minimum time in ms of the same call on the same parsed documents, each version in its own fresh processes (Node 26, Apple M5 Pro); the corpus is 79 OpenAPI and AsyncAPI descriptions plus the Stripe, Box and Twilio descriptions split into 747, 180 and 153 files. Outputs are identical.
-
-| task | 1.1.0 | 1.2.0 | change |
-|---|---|---|---|
-| bundle the corpus | 528 | 437 | −17% |
-| dereference the corpus | 460 | 378 | −18% |
-| dereference the corpus, `cycles: "cut"` (without the Stripe split, see below) | 402 | 267 | −34% |
-| bundle the 11.6 MB GitHub description | 68 | 58 | −15% |
-| dereference it, `cycles: "cut"` | 56 | 40 | −30% |
-| dereference the 7.7 MB EC2 description, `cycles: "cut"` | 102 | 72 | −30% |
-| bundle the Stripe split (747 files) | 29 | 26 | −12% |
-
-Memory allocated per pass over the corpus: bundle 1 065 → 617 MB, dereference 1 306 → 806 MB, cut mode 852 → 461 MB.
-
-### No depth limits
-
-Nothing recurses along `$ref` chains, nesting or `$ref` siblings, so the depth of a document is limited by memory only. Time is linear in the size of the input and the output:
-
-| input | 10 000 | 100 000 | 1 000 000 | 1.1.0 |
-|---|---|---|---|---|
-| chain of references between definitions, `bundle` | 37 ms | 0.39 s | 5.6 s | stack overflow from 2 300 |
-| the same chain, `dereference` `cycles: "cut"` | 62 ms | 0.71 s | 8.9 s | stack overflow from 1 050 |
-| chain through as many documents, `bundle` | 23 ms | 0.30 s | 3.4 s | stack overflow from 6 200 |
-| nesting with a reference at the bottom, `bundle` | 17 ms | 0.13 s | 1.3 s | 47 s at 100 000 (quadratic) |
-| nesting, `dereference` `cycles: "cut"` | 31 ms | 0.23 s | 3.0 s | stack overflow from 1 500 |
-| lattice: level i refers to level i+1 twice (2^n paths), `cycles: "cut"` | 0.11 s | 1.2 s | 20 s | stack overflow from 620 levels |
-
-Two shapes are quadratic because their result is: a reference with siblings nested in siblings at every level (each reference site carries its path, so the reference graph holds n²/2 path segments) and a pure `$ref` loop of n aliases without content (each of the n errors lists the n members of the loop). Cut mode across files keeps one output per document stack, as Spectral's resolver does: on documents whose files refer to each other in many ways (the Stripe split) the number of stacks explodes, in 1.1.0 (out of memory) as in 1.2.0.
 
 ## Contributing
 When contributing, keep in mind that it is an objective of `api-ref-bundler` to have no package dependencies. This may change in the future, but for now, no-dependencies.

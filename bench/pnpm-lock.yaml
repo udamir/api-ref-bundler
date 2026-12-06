@@ -26,6 +26,9 @@ importers:
       api-ref-bundler-0.5.1:
         specifier: npm:api-ref-bundler@0.5.1
         version: api-ref-bundler@0.5.1
+      api-ref-bundler-1.1.0:
+        specifier: npm:api-ref-bundler@1.1.0
+        version: api-ref-bundler@1.1.0
       yaml:
         specifier: ^2.8.0
         version: 2.9.1
@@ -133,6 +136,10 @@ packages:
     resolution: {integrity: sha512-g5YOyKvQVDaTpRpDEmRtnAWZbi1Ur/i9qPJRVf6l9wafg+LJuJn6Aze+wI9h+1qpUSgvLE1CGCiOFlrrBwYEyg==}
     engines: {node: '>=18.0.0'}
 
+  api-ref-bundler@1.1.0:
+    resolution: {integrity: sha512-jNWO4ZTX6u4NMcfa/MzqGhK0Zt36h0hcXZO3p+kj4YdH5JKLkcvrTaFHsWmSkyYcLqrS6YO2YBIIWJrZJmSFxQ==}
+    engines: {node: '>=20.19.0'}
+
   argparse@3.0.4:
     resolution: {integrity: sha512-fwWK3Zq22l4XJJjx5mcBHGikIk+hJqO+32dPm0Jur7+rtG5x1scOjSfdT9ZKeWHPpsya/l0HHK4tDImBkTrtvA==}
 
@@ -170,6 +177,10 @@ packages:
   json-crawl@0.4.2:
     resolution: {integrity: sha512-MOKk9cjtpMrP4H1DmG+PtS7aFWg9OuSqxc/wpFcOE++yVnD5Bi5iKoXD6oqs+kltRwJRgZBYMozRNpQpxD/TJw==}
     engines: {node: '>=14.0.0'}
+
+  json-crawl@1.2.0:
+    resolution: {integrity: sha512-fNVoylzzpQx++/XEqChuX4Hyf3M1U1mM8zpWn6kAfQHbuHsSxuW1AgnjqL62kPl2PHuMdCMKgWs6iU1Go1gj9Q==}
+    engines: {node: '>=18.0.0'}
 
   json-schema-to-ts@3.1.1:
     resolution: {integrity: sha512-+DWg8jCJG2TEnpy7kOm/7/AxaYoaRbjVB4LFZLySZlWn8exGs3A4OLJR966cVvU26N7X9TWxl+Jsw7dzAqKT6g==}
@@ -384,6 +395,10 @@ snapshots:
     dependencies:
       json-crawl: 0.4.2
 
+  api-ref-bundler@1.1.0:
+    dependencies:
+      json-crawl: 1.2.0
+
   argparse@3.0.4: {}
 
   colorette@2.0.20: {}
@@ -407,6 +422,8 @@ snapshots:
       argparse: 3.0.4
 
   json-crawl@0.4.2: {}
+
+  json-crawl@1.2.0: {}
 
   json-schema-to-ts@3.1.1:
     dependencies:

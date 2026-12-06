@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "api-ref-bundler compared with its previous release and with popular libraries that bundle or dereference $ref documents",
+  "description": "api-ref-bundler compared with its previous releases and with popular libraries that bundle or dereference $ref documents",
   "scripts": {
     "fixtures": "node fixtures/generate.mjs",
     "bench": "node --max-old-space-size=8192 run.mjs",
@@ -16,6 +16,7 @@
     "@scalar/openapi-parser": "0.29.25",
     "@stoplight/json-ref-resolver": "3.1.6",
     "api-ref-bundler-0.5.1": "npm:api-ref-bundler@0.5.1",
+    "api-ref-bundler-1.1.0": "npm:api-ref-bundler@1.1.0",
     "yaml": "^2.8.0"
   }
 }

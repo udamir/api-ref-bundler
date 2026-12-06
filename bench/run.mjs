@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import os from "node:os"
-import { CURRENT, PREVIOUS, libraries, versions } from "./lib/libraries.mjs"
+import { CURRENT, RELEASES, libraries, versions } from "./lib/libraries.mjs"
 import { checks } from "./lib/checks.mjs"
 import { fmtMs, runCases, RUNS, WARMUP } from "./lib/harness.mjs"
 
@@ -51,12 +51,23 @@ if (cellFlag >= 0) {
   process.exit(0)
 }
 
+// BENCH_MAX_LOAD=<n>: before each cell, wait until the 1-minute load average is at most n
+const MAX_LOAD = Number(process.env.BENCH_MAX_LOAD ?? 0)
+const waitForLoad = () => {
+  if (!(MAX_LOAD > 0) || os.loadavg()[0] <= MAX_LOAD) { return }
+  console.log(`  waiting for the load average (${os.loadavg()[0].toFixed(2)}) to drop to ${MAX_LOAD}`)
+  while (os.loadavg()[0] > MAX_LOAD) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_000) }
+}
+
 console.log(`${cases.length} cells, one fresh process each`)
 const startedAt = new Date()
 const self = fileURLToPath(import.meta.url)
 const results = []
 for (let i = 0; i < cases.length; i++) {
   const { case: name, fixture, library, note } = cases[i]
+  waitForLoad()
+  // the 1-minute load average when the cell starts: the report prints its range, other processes skew timings
+  const load = os.loadavg()[0]
   let row
   try {
     const out = execFileSync(process.execPath, [...process.execArgv, self, "--cell", String(i)], { encoding: "utf8", maxBuffer: 1 << 26, env: process.env })
@@ -65,6 +76,7 @@ for (let i = 0; i < cases.length; i++) {
     // a crash of the whole process (e.g. out of memory) is a result too
     row = { case: name, fixture, library, note, status: "error", error: `process failed: ${String(e.message).split("\n")[0]}` }
   }
+  row.load = Math.round(load * 100) / 100
   results.push(row)
   console.log(`  ${name} | ${fixture} | ${library}: ${row.status === "ok" ? `median ${fmtMs(row.median)} ms, min ${fmtMs(row.min)} ms${row.truncated ? " (truncated)" : ""}` : `ERROR ${row.error}`}`)
 }
@@ -111,15 +123,17 @@ const table = (op) => {
 }
 
 const cpu = os.cpus()[0]?.model ?? "unknown"
+const loads = results.map((r) => r.load)
 const report = `# api-ref-bundler benchmark
 
-${CURRENT} compared with the last release (${PREVIOUS}) and with popular libraries that bundle or dereference \`$ref\` documents. Everything below is produced by the scripts in this directory.
+${CURRENT} compared with its releases ${RELEASES.join(" and ")} and with popular libraries that bundle or dereference \`$ref\` documents. Everything below is produced by the scripts in this directory.
 
 ## Run it
 
 \`\`\`sh
 pnpm install --ignore-workspace
 pnpm run all        # builds the library (pnpm build in the repository root), generates the fixtures, runs every cell and rewrites this file
+BENCH_MAX_LOAD=2 pnpm run bench   # runs the cells again; before each one waits until the 1-minute load average is at most 2
 \`\`\`
 
 ## Environment
@@ -130,11 +144,12 @@ pnpm run all        # builds the library (pnpm build in the repository root), ge
 | CPU | ${cpu}, ${os.cpus().length} logical cores, ${Math.round(os.totalmem() / 2 ** 30)} GB RAM |
 | OS | ${os.type()} ${os.release()} (${process.platform} ${process.arch}) |
 | Date | ${startedAt.toISOString()} |
+| Load average (1 min) at the start of the cells | ${Math.min(...loads).toFixed(2)}–${Math.max(...loads).toFixed(2)} |
 
 | library | version |
 |---|---|
 | ${CURRENT} | \`dist/index.mjs\` built by \`vp pack\` |
-| ${PREVIOUS} | npm release |
+${RELEASES.map((name) => `| ${name} | npm release |`).join("\n")}
 ${Object.entries(versions).map(([name, v]) => `| ${name} | ${v} |`).join("\n")}
 
 ## Method
