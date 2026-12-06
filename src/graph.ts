@@ -345,7 +345,13 @@ export class GraphBuilder {
       stack.pop()
       if (frame.key !== undefined) {
         guard.delete(frame.key)
-        if (!frame.hit && step.kind !== "pending" && step.kind !== "cycle") {
+        // a merged (non-canonical) value is a new object per resolution: not memoised
+        if (
+          !frame.hit &&
+          step.kind !== "pending" &&
+          step.kind !== "cycle" &&
+          (step.kind !== "found" || step.canonical)
+        ) {
           this.memo.set(frame.key, step)
           this.memoLog.push(frame.key)
           if (step.kind === "error" && step.detail.tokens === frame.tokens) {
