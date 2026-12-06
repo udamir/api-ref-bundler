@@ -1,10 +1,12 @@
-import { isObject } from "json-crawl"
+import { isObject, syncCrawl } from "json-crawl"
 import {
   type CloneContext,
   type CloneHook,
+  type CloneResult,
+  type CloneStep,
   cloneTree,
+  type SubClone,
   type WalkBase,
-  walkTree,
 } from "./crawl"
 import type { DereferenceContext, DereferenceOptions } from "./dereference"
 import { refErrorMessage } from "./errors"
@@ -16,6 +18,7 @@ import {
   selectSiblings,
   siblingStrategyOf,
 } from "./siblings"
+import { stringifyJson } from "./json"
 import type { JsonNode } from "./types"
 import { buildPointer, mergeValues, parseRef, setOwn } from "./utils"
 
@@ -23,6 +26,8 @@ type Hooks = NonNullable<DereferenceOptions["hooks"]>
 type OutputNode = Record<string | number, unknown>
 type State = { document: string; literal?: boolean }
 type Ctx = CloneContext<State>
+
+const DONE = { done: true }
 
 interface Entry {
   target: Target
@@ -62,7 +67,7 @@ export const emitDereferenced = (
   const root: { "#": unknown } = { "#": undefined }
 
   const memo = new Map<Target, Map<string, Entry>>()
-  const inProgress = new Map<Target, Entry[]>()
+  const inProgress = new Map<Target, Entry>() // at most one entry per target is on the path
   // a `$ref` node with siblings is a target of its own (`#/a` → `{ $ref, ...siblings }`)
   const ownTargets = new WeakMap<object, Target>()
   for (const target of graph.targets.values()) {
@@ -109,21 +114,27 @@ export const emitDereferenced = (
       return
     }
     const seen = new WeakSet<object>()
-    walkTree(
+    const base = at.path
+    syncCrawl(
       output,
-      (ctx) => {
-        if (isObject(ctx.value)) {
-          if (seen.has(ctx.value)) {
-            return { skip: true }
+      (c) => {
+        const value = c.value
+        if (isObject(value)) {
+          if (seen.has(value)) {
+            return DONE
           }
-          seen.add(ctx.value)
+          seen.add(value)
         }
-        const uctx = userCtx(ctx)
-        hooks.onCrawl?.(ctx.value as JsonNode, uctx)
-        return { exit: () => hooks.onExit?.(ctx.value as JsonNode, uctx) }
+        const uctx = userCtx({
+          value,
+          key: c.key ?? "",
+          path: [...base, ...c.path],
+          parent: c.parent,
+        })
+        hooks.onCrawl?.(value as JsonNode, uctx)
+        return { exitHook: () => hooks.onExit?.(value as JsonNode, uctx) }
       },
-      undefined,
-      at,
+      { lazyPath: true },
     )
   }
 
@@ -143,24 +154,14 @@ export const emitDereferenced = (
       memo.set(target, bySig)
     }
     bySig.set(sig, entry)
-    const active = inProgress.get(target)
-    if (active) {
-      active.push(entry)
-    } else {
-      inProgress.set(target, [entry])
-    }
+    // never in progress here: a target in progress on the path is a cycle (`handleSite`)
+    inProgress.set(target, entry)
     return entry
   }
 
   /** Takes an entry off the current path (it is no longer an ancestor of what is emitted next). */
   const leavePath = (entry: Entry) => {
-    const active = inProgress.get(entry.target)
-    const index = active ? active.lastIndexOf(entry) : -1
-    if (index < 0) {
-      return
-    }
-    ;(active as Entry[]).splice(index, 1)
-    if (!(active as Entry[]).length) {
+    if (inProgress.get(entry.target) === entry) {
       inProgress.delete(entry.target)
     }
   }
@@ -180,22 +181,26 @@ export const emitDereferenced = (
     }
   }
 
-  const emitSiblings = (layer: Layer, at: WalkBase): unknown =>
-    cloneTree(layer.siblings, hook, { document: layer.document }, at)
+  const siblingsClone = (layer: Layer, at: Ctx): SubClone<State> => ({
+    root: layer.siblings,
+    state: { document: layer.document },
+    base: at,
+  })
 
   const hook: CloneHook<State> = (ctx) => {
     const { value, key, state } = ctx
     const uctx = hooks ? userCtx(ctx) : undefined
     hooks?.onCrawl?.(value as JsonNode, uctx as DereferenceContext)
     const exit = hooks?.onExit
-      ? () =>
+      ? () => {
           hooks.onExit?.(ctx.node[key] as JsonNode, uctx as DereferenceContext)
+        }
       : undefined
     const isRoot = !rootVisited
     rootVisited = true
 
     if (state.literal) {
-      return { exit } // data: copied as is
+      return exit && { exit } // data: copied as is
     }
     if (isObject(value) && graph.isLiteral(value)) {
       return { state: { ...state, literal: true }, exit }
@@ -219,9 +224,9 @@ export const emitDereferenced = (
           },
         }
       }
-      return { exit }
+      return exit && { exit }
     }
-    return { exit }
+    return exit && { exit }
   }
 
   const handleSite = (
@@ -244,7 +249,8 @@ export const emitDereferenced = (
     let combined: Record<string, unknown> | null = null
     let cur = first
 
-    const applyChain = (out: unknown): unknown => {
+    /** Applies the siblings of the chain to the emitted target, innermost first (sub-clones). */
+    function* applyChain(out: unknown): CloneStep<State, unknown> {
       let result = out
       for (let i = chain.length - 1; i >= 0; i--) {
         const layer = chain[i]
@@ -253,18 +259,33 @@ export const emitDereferenced = (
           leavePath(started[j])
         }
         if (layer.siblings) {
-          result = applySiblings(strategy, result, emitSiblings(layer, ctx))
+          const emitted = yield siblingsClone(layer, ctx)
+          result = applySiblings(strategy, result, emitted)
         }
       }
       return result
+    }
+
+    function* closeWithSiblings(): CloneStep<State, void> {
+      setOwn(ctx.node, ctx.key, yield* applyChain(ctx.node[ctx.key]))
+      completeEntries(started)
+      exit?.()
     }
 
     const finish = (value: unknown, document: string) => ({
       value,
       state: { document },
       exit: () => {
+        if (chain.some((layer) => layer.siblings)) {
+          return closeWithSiblings()
+        }
         if (chain.length) {
-          setOwn(ctx.node, ctx.key, applyChain(ctx.node[ctx.key]))
+          for (let i = chain.length - 1; i >= 0; i--) {
+            for (let j = i; j < started.length; j++) {
+              leavePath(started[j])
+            }
+          }
+          setOwn(ctx.node, ctx.key, ctx.node[ctx.key])
         }
         completeEntries(started)
         exit?.()
@@ -275,6 +296,29 @@ export const emitDereferenced = (
       setOwn(ctx.node, ctx.key, output)
       completeEntries(started)
       return { value: output, assign: true, exit }
+    }
+
+    /** A target materialised without siblings is reused: the chain's siblings are merged into a copy. */
+    function* reuseWithSiblings(
+      plain: unknown,
+    ): CloneStep<State, CloneResult<State>> {
+      let out = plain
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const outer = chain[i]
+        for (let j = i; j < started.length; j++) {
+          leavePath(started[j])
+        }
+        if (outer.siblings) {
+          const emitted = yield siblingsClone(outer, ctx)
+          out =
+            strategy === "allOf"
+              ? { allOf: [out, emitted] }
+              : isObject(out) && !Array.isArray(out)
+                ? mergeValues(out, emitted)
+                : out
+        }
+      }
+      return assign(out)
     }
 
     while (true) {
@@ -295,20 +339,17 @@ export const emitDereferenced = (
         )
         let ref = keptRef(graph, cur)
         if (error.type === "cycle-without-content") {
+          // a pure loop is made of valid pointers: the written one and its members' keys
           const parsed = parseRef(cur.ref, cur.document)
-          const candidates: SourceRef[] = []
-          if (parsed.tokens) {
-            candidates.push({
-              document: parsed.filePath,
-              tokens: parsed.tokens,
-            })
-          }
-          for (const member of error.members ?? []) {
+          const candidates: SourceRef[] = [
+            { document: parsed.filePath, tokens: parsed.tokens as string[] },
+          ]
+          for (const member of error.members as string[]) {
             const [document, pointer] = splitRef(member)
-            const tokens = parseTokens(pointer)
-            if (tokens) {
-              candidates.push({ document, tokens })
-            }
+            candidates.push({
+              document,
+              tokens: parseTokens(pointer) as string[],
+            })
           }
           candidates.push({ document: error.document, tokens: error.tokens })
           for (const candidate of candidates) {
@@ -323,9 +364,8 @@ export const emitDereferenced = (
       }
 
       const target = cur.target as Target
-      const active = inProgress.get(target)
-      if (active?.length) {
-        const entry = active[0]
+      const entry = inProgress.get(target)
+      if (entry) {
         if (hooks?.onCycle) {
           const pointer = pointerOf(entry)
           const decision = hooks.onCycle(pointer, userCtx(ctx), {
@@ -370,7 +410,7 @@ export const emitDereferenced = (
         )
       }
 
-      const sig = combinedHere ? JSON.stringify(combinedHere) : ""
+      const sig = combinedHere ? (stringifyJson(combinedHere) as string) : ""
       const bySig = memo.get(target)
       const done = bySig?.get(sig)
       if (done?.done) {
@@ -386,23 +426,7 @@ export const emitDereferenced = (
           revisit(outputOf(plain), ctx)
         }
         chain.push(layer)
-        let out: unknown = outputOf(plain)
-        for (let i = chain.length - 1; i >= 0; i--) {
-          const outer = chain[i]
-          for (let j = i; j < started.length; j++) {
-            leavePath(started[j])
-          }
-          if (outer.siblings) {
-            const emitted = emitSiblings(outer, ctx)
-            out =
-              strategy === "allOf"
-                ? { allOf: [out, emitted] }
-                : isObject(out) && !Array.isArray(out)
-                  ? mergeValues(out, emitted)
-                  : out
-          }
-        }
-        return assign(out)
+        return reuseWithSiblings(outputOf(plain))
       }
 
       started.push(startEntry(target, sig, ctx))
@@ -410,9 +434,8 @@ export const emitDereferenced = (
       combined = combinedHere
 
       if (isRefNode(target.node)) {
-        cur =
-          graph.siteOf(target.node) ??
-          graph.lookupRef(target.document, target.node.$ref)
+        // a target node is crawled, so its `$ref` is a site
+        cur = graph.siteOf(target.node) as Site
         continue
       }
       return finish(target.node, target.document)

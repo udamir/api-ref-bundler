@@ -9,15 +9,18 @@ import { Resolver } from "@stoplight/json-ref-resolver"
 import { bundle as scalarBundle } from "@scalar/json-magic/bundle"
 import { dereference as scalarDereference } from "@scalar/openapi-parser"
 import * as current from "../../dist/index.mjs"
-import * as previous from "api-ref-bundler-0.5.1"
+import * as release110 from "api-ref-bundler-1.1.0"
+import * as release051 from "api-ref-bundler-0.5.1"
 
 // read from node_modules directly: not every package exports its package.json
 const version = (name) => JSON.parse(readFileSync(new URL(`../node_modules/${name}/package.json`, import.meta.url), "utf8")).version
 
 export const ENTRY = "api.json"
-// the repository is not released yet, so it is labelled by where it comes from, not by its package.json version
-export const CURRENT = "api-ref-bundler (this repository)"
-export const PREVIOUS = `api-ref-bundler ${version("api-ref-bundler-0.5.1")}`
+// the build of this repository is labelled by its package.json version and by where it comes from
+const ownVersion = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version
+export const CURRENT = `api-ref-bundler ${ownVersion} (this repository)`
+// published releases measured next to it, newest first
+export const RELEASES = [`api-ref-bundler ${version("api-ref-bundler-1.1.0")}`, `api-ref-bundler ${version("api-ref-bundler-0.5.1")}`]
 export const versions = {
   "@apidevtools/json-schema-ref-parser": version("@apidevtools/json-schema-ref-parser"),
   "@redocly/openapi-core": version("@redocly/openapi-core"),
@@ -65,7 +68,8 @@ const scalarBundled = (files) => scalarBundle(`${ROOT}${ENTRY}`, { plugins: [sca
 
 export const libraries = {
   [CURRENT]: apiRefBundler(current),
-  [PREVIOUS]: apiRefBundler(previous),
+  [RELEASES[0]]: apiRefBundler(release110),
+  [RELEASES[1]]: apiRefBundler(release051),
   "json-schema-ref-parser": {
     mutates: true,
     bundle: (files) => $RefParser.bundle(`${ROOT}${ENTRY}`, refParserOptions(files)),

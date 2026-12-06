@@ -60,16 +60,92 @@ const defaultName = (target: Target): string => {
     : filename(target.document)
 }
 
-const compareSlots = (a: Target, b: Target): number => {
-  if (a.wave !== b.wave) {
-    return a.wave - b.wave
+/** Slot order: (wave, document, pointer); pointers are built once per target. */
+const slotOrder = (targets: Target[]): Target[] => {
+  const pointers = new Map<Target, string>()
+  for (const target of targets) {
+    pointers.set(target, buildPointer(target.tokens))
   }
-  if (a.document !== b.document) {
-    return a.document < b.document ? -1 : 1
+  return targets.sort((a, b) => {
+    if (a.wave !== b.wave) {
+      return a.wave - b.wave
+    }
+    if (a.document !== b.document) {
+      return a.document < b.document ? -1 : 1
+    }
+    const pa = pointers.get(a) as string
+    const pb = pointers.get(b) as string
+    return pa < pb ? -1 : pa > pb ? 1 : 0
+  })
+}
+
+/** Canonical targets of one document by pointer (a trie over the tokens). */
+interface TargetTrie {
+  target: Target | undefined
+  children: Map<string, TargetTrie> | undefined
+}
+
+/**
+ * Canonical targets by location, kept in step with the graph's target map (which only grows: references met while
+ * emitting add targets). Replaces the lookups of `toKey(document, prefix)` for every prefix of a pointer, which
+ * cost time quadratic in the pointer's length.
+ */
+class TargetIndex {
+  private documents = new Map<string, TargetTrie>()
+  private indexed = 0
+  public version = 0
+
+  constructor(private targets: Map<string, Target>) {}
+
+  public sync(): void {
+    if (this.targets.size === this.indexed) {
+      return
+    }
+    let i = 0
+    for (const [key, target] of this.targets) {
+      if (i++ < this.indexed) {
+        continue
+      }
+      if (key !== toKey(target.document, target.tokens)) {
+        continue // synthetic targets have no location
+      }
+      let node: TargetTrie | undefined = this.documents.get(target.document)
+      if (!node) {
+        node = { target: undefined, children: undefined }
+        this.documents.set(target.document, node)
+      }
+      for (const token of target.tokens) {
+        const children: Map<string, TargetTrie> = (node.children ??= new Map())
+        let child: TargetTrie | undefined = children.get(token)
+        if (!child) {
+          child = { target: undefined, children: undefined }
+          children.set(token, child)
+        }
+        node = child
+      }
+      node.target ??= target
+    }
+    this.indexed = this.targets.size
+    this.version++
   }
-  const pa = buildPointer(a.tokens)
-  const pb = buildPointer(b.tokens)
-  return pa < pb ? -1 : pa > pb ? 1 : 0
+
+  /** Targets at the prefixes of `tokens` (index k: the prefix of length k), up to `length`. */
+  public prefixes(
+    document: string,
+    tokens: readonly string[],
+    length: number,
+  ): (Target | undefined)[] {
+    this.sync()
+    const found: (Target | undefined)[] = []
+    let node = this.documents.get(document)
+    for (let k = 0; node && k <= length; k++) {
+      found.push(node.target)
+      if (k < length) {
+        node = node.children?.get(tokens[k])
+      }
+    }
+    return found
+  }
 }
 
 /**
@@ -93,19 +169,44 @@ export const planBundle = (
   const slots: Slot[] = []
   const sourceMap: SourceMap = new Map()
 
+  const containers = new Map<string, string[] | undefined>()
   const containerTokensOf = (site: Site): string[] | undefined => {
     const container = options.container ?? site.container
     if (!container) {
       return undefined
     }
-    const tokens = parsePointer(container)
-    return tokens.some(isUnsafeKey) ? undefined : tokens
+    if (!containers.has(container)) {
+      const tokens = parsePointer(container)
+      containers.set(container, tokens.some(isUnsafeKey) ? undefined : tokens)
+    }
+    return containers.get(container)
   }
 
   const isRootInternal = (target: Target): boolean =>
     target.canonical &&
     target.document === rootDocument &&
     startsWith(target.tokens, rootTokens)
+
+  const index = new TargetIndex(targets)
+  const ancestorCache = new Map<
+    Target,
+    { version: number; list: (Target | undefined)[] }
+  >()
+  /** Targets at the proper prefixes of a canonical target's pointer (index k: prefix of length k). */
+  const ancestorsOf = (target: Target): (Target | undefined)[] => {
+    index.sync()
+    const cached = ancestorCache.get(target)
+    if (cached && cached.version === index.version) {
+      return cached.list
+    }
+    const list = index.prefixes(
+      target.document,
+      target.tokens,
+      target.tokens.length - 1,
+    )
+    ancestorCache.set(target, { version: index.version, list })
+    return list
+  }
 
   /** Nearest proper ancestor target (same document) satisfying `accept`. */
   const ancestorOf = (
@@ -115,10 +216,9 @@ export const planBundle = (
     if (!target.canonical) {
       return undefined
     }
-    for (let k = target.tokens.length - 1; k >= 0; k--) {
-      const ancestor = targets.get(
-        toKey(target.document, target.tokens.slice(0, k)),
-      )
+    const ancestors = ancestorsOf(target)
+    for (let k = ancestors.length - 1; k >= 0; k--) {
+      const ancestor = ancestors[k]
       if (ancestor && accept(ancestor)) {
         return ancestor
       }
@@ -245,7 +345,7 @@ export const planBundle = (
       }
     }
   }
-  const sorted = [...candidates.keys()].sort(compareSlots)
+  const sorted = slotOrder([...candidates.keys()])
   const occupied = new Map<string, Set<string>>()
   const counters = new Map<string, number>()
   const occupiedIn = (container: string[]): Set<string> => {
@@ -329,16 +429,13 @@ export const planBundle = (
     if (document === rootDocument && startsWith(tokens, rootTokens)) {
       return tokens.slice(rootTokens.length)
     }
-    for (let k = tokens.length; k >= 0; k--) {
-      const target = targets.get(toKey(document, tokens.slice(0, k)))
+    const prefixes = index.prefixes(document, tokens, tokens.length)
+    for (let k = prefixes.length - 1; k >= 0; k--) {
+      // the nearest located-or-not target decides (indexed targets are canonical)
+      const target = prefixes[k]
       if (target) {
         const base = location(target)
-        if (base) {
-          return [...base, ...tokens.slice(k)]
-        }
-        if (target.canonical) {
-          break
-        }
+        return base ? [...base, ...tokens.slice(k)] : undefined
       }
     }
     return undefined

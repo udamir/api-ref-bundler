@@ -1,6 +1,11 @@
 import { isObject } from "json-crawl"
 import type { BundleContext, BundleOptions } from "./bundle"
-import { type CloneContext, type CloneHook, cloneTree } from "./crawl"
+import {
+  type CloneContext,
+  type CloneHook,
+  type CloneStep,
+  cloneTree,
+} from "./crawl"
 import { type RefErrorDetail, refErrorMessage } from "./errors"
 import type { ReferenceGraph, Site, SourceRef, Target } from "./graph"
 import type { BundlePlan } from "./plan"
@@ -96,7 +101,8 @@ export const emitBundle = (
     if (immediate) {
       return immediate
     }
-    for (const member of site.error?.members ?? []) {
+    // a pure loop always lists its members
+    for (const member of (site.error as RefErrorDetail).members as string[]) {
       const [document, pointer] = splitRef(member)
       const tokens = parseTokens(pointer)
       const location = tokens && locate({ document, tokens })
@@ -116,7 +122,9 @@ export const emitBundle = (
     const uctx = hooks ? userCtx(ctx) : undefined
     hooks?.onCrawl?.(value, uctx as BundleContext)
     const exit = hooks?.onExit
-      ? () => hooks.onExit?.(ctx.node[key], uctx as BundleContext)
+      ? () => {
+          hooks.onExit?.(ctx.node[key], uctx as BundleContext)
+        }
       : undefined
 
     if (isObject(value)) {
@@ -124,7 +132,7 @@ export const emitBundle = (
       if (site) {
         return handleSite(site, ctx, uctx, exit)
       }
-      return { exit }
+      return exit && { exit }
     }
 
     if (typeof value === "string" && isObject(ctx.parent)) {
@@ -136,7 +144,7 @@ export const emitBundle = (
         }
       }
     }
-    return { exit }
+    return exit && { exit }
   }
 
   const handleSite = (
@@ -151,29 +159,38 @@ export const emitBundle = (
     const inlined: Target[] = []
     let cur = first
 
+    /** Ends the site: siblings of the chain applied (sub-clones), identity stripped, inlined targets released. */
+    const close = () => {
+      stripIdentity(ctx.node[ctx.key], inlined)
+      for (const target of inlined) {
+        inProgress.delete(target)
+      }
+      exit?.()
+    }
+    function* closeWithSiblings(): CloneStep<null, void> {
+      let out = ctx.node[ctx.key]
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const layer = chain[i]
+        if (layer.siblings) {
+          const emitted = yield { root: layer.siblings, state: null, base: ctx }
+          out = applySiblings(strategy, out, emitted)
+        }
+      }
+      setOwn(ctx.node, ctx.key, out)
+      close()
+    }
+
     const finish = (value: unknown, assign = false) => ({
       value,
       assign,
       exit: () => {
+        if (chain.some((layer) => layer.siblings)) {
+          return closeWithSiblings()
+        }
         if (chain.length) {
-          let out = ctx.node[ctx.key]
-          for (let i = chain.length - 1; i >= 0; i--) {
-            const layer = chain[i]
-            if (layer.siblings) {
-              out = applySiblings(
-                strategy,
-                out,
-                cloneTree(layer.siblings, hook, null, ctx),
-              )
-            }
-          }
-          setOwn(ctx.node, ctx.key, out)
+          setOwn(ctx.node, ctx.key, ctx.node[ctx.key])
         }
-        stripIdentity(ctx.node[ctx.key], inlined)
-        for (const target of inlined) {
-          inProgress.delete(target)
-        }
-        exit?.()
+        close()
       },
     })
 
@@ -201,8 +218,10 @@ export const emitBundle = (
       }
 
       const location = plan.location(target)
+      // a site whose content contains the site itself refers to its own location the second time (1.1.0 inlined
+      // the content again and again until it ran out of memory)
       if (
-        emitHere ||
+        (emitHere && !inProgress.has(target)) ||
         (!location &&
           typeof target.node !== "string" &&
           !inProgress.has(target))
@@ -212,6 +231,7 @@ export const emitBundle = (
         inlined.push(target)
         if (isRefNode(target.node)) {
           const next = graph.siteOf(target.node)
+          /* v8 ignore else -- a `$ref` target node is crawled, and a site whose target is its own node has a location */
           if (next && next !== cur) {
             cur = next
             continue
@@ -240,9 +260,8 @@ export const emitBundle = (
   if (!plan.slots.length) {
     return output
   }
-  const container: Record<string | number, unknown> = isObject(output)
-    ? output
-    : {}
+  // definitions are hoisted only for references, which only an object root holds
+  const container = output as Record<string | number, unknown>
   for (const slot of plan.slots) {
     const emitted = cloneTree(slot.target.node, hook, null, {
       depth: slot.path.length,

@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0]
+
+### Highlights
+
+- **No depth limits.** `bundle`, `dereference` (every `cycles` mode), the synchronous variants and `RefResolver` no longer recurse along `$ref` chains, nesting or `$ref` siblings: a chain of 1 000 000 references, a chain through 1 000 000 documents and documents nested 1 000 000 levels deep resolve, where 1.1.0 threw `RangeError: Maximum call stack size exceeded` (from about 2 300 references in a chain, 1 050 in cut mode, 620 levels of a reference lattice in cut mode, 740 levels of nested `$ref` siblings).
+- **Linear time on long chains.** Each part of a `$ref` chain is resolved once: a chain of 100 000 definitions is bundled in 0.3 s and dereferenced in cut mode in 0.6 s; a document nested 100 000 levels deep is bundled in 0.11 s (1.1.0: 43 s).
+- **Faster.** Compared with 1.1.0 in the Performance benchmark of the README: a 5.1 MB OpenAPI document is bundled and dereferenced about 20% faster, 1 000 mutually recursive schemas are dereferenced with `enableCircular` 20% faster, and a spec of 303 files is bundled and dereferenced 10% faster.
+- **Same output.** Outputs, hook calls and the reference graph are identical to 1.1.0 for every input 1.1.0 can process; the exceptions are inputs on which 1.1.0 never finished or overflowed the stack (see Fixes).
+
+### Fixes
+
+- `bundle` no longer runs out of memory when a target inlined at its first reference contains that same reference (for example an external document that refers back into the part that inlines it): the inner occurrence refers to the location where the target was inlined.
+- `dereference` with `cycles: "js"` (or an `onCycle` hook that returns `"link"`) no longer throws `RangeError` when the siblings of references on a cycle are merged into the cyclic output: the merge links back to the object it is building.
+- `mergeValues` and `setValueByPath` work on values of any depth.
+
+### Requirements
+
+- json-crawl 1.3.0 (was 1.2.0).
+
 ## [1.1.0]
 
 ### Highlights
