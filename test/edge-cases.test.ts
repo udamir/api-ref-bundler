@@ -162,6 +162,35 @@ describe("targets merged on the way", () => {
 })
 
 describe("entry and document failures", () => {
+  it("reads a document whose path holds a malformed percent escape as written", async () => {
+    const docs = {
+      "/main.json": {
+        $schema: SCHEMA,
+        properties: { a: { $ref: "100%.json#/definitions/A" } },
+      },
+      "/100%.json": { definitions: { A: { type: "string" } } },
+    }
+    const out = (await dereference("/main.json", resolverOf(docs))) as {
+      properties: { a: unknown }
+    }
+    expect(out.properties.a).toEqual({ type: "string" })
+    const bundled = (await bundle("/main.json", resolverOf(docs))) as {
+      properties: { a: { $ref: string } }
+    }
+    expect(bundled.properties.a.$ref).toMatch(/^#\//)
+    const onError = vi.fn()
+    const missing = (await dereference(
+      "/main.json",
+      resolverOf({ "/main.json": docs["/main.json"] }),
+      { hooks: { onError } },
+    )) as { properties: { a: unknown } }
+    expect(missing.properties.a).toEqual({ $ref: "100%.json#/definitions/A" })
+    expect(onError.mock.calls[0]?.[2]).toMatchObject({
+      type: "missing",
+      document: "/100%.json",
+    })
+  })
+
   it("rejects an entry pointer that runs into a pure loop or is not a pointer", async () => {
     const docs = {
       "/main.json": { a: { $ref: "#/b" }, b: { $ref: "#/a" } },
