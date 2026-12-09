@@ -43,6 +43,15 @@ describe("reference utilities", () => {
     expect(normalizeDocumentId("./dir/../a.json")).toBe("a.json")
   })
 
+  it("keeps a path with a malformed percent escape as written", () => {
+    expect(normalize("./dir/../100%.yaml")).toBe("100%.yaml")
+    expect(normalizeDocumentId("a%zz/./b.yaml")).toBe("a%zz/b.yaml")
+    expect(normalizeDocumentId("a%20b.yaml")).toBe("a b.yaml")
+    expect(resolveDocumentId("100%.yaml", "dir/base.yaml")).toBe(
+      "dir/100%.yaml",
+    )
+  })
+
   it("normalises posix paths", () => {
     expect(normalize("")).toBe(".")
     expect(normalize("./")).toBe("./")

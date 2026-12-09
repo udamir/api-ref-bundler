@@ -90,9 +90,10 @@ export const normalize = (p: string) => {
 
   try {
     path = decodeURIComponent(path)
-  } finally {
-    path = posixNormalize(path, !isAbsolute)
+  } catch {
+    // a malformed escape (`%zz`, a lone `%`): the path is kept as written
   }
+  path = posixNormalize(path, !isAbsolute)
 
   if (path.length === 0 && !isAbsolute) {
     path = "."

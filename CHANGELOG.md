@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1]
+
+### Fixes
+
+- A file path with a malformed percent escape (`100%.yaml`, `a%zz.json`) no longer throws `URIError: URI malformed` from `normalizeDocumentId`, `resolveDocumentId`, `relativePath`, `normalize`, `bundle` or `dereference`: the path is kept as written and given to the resolver.
+
 ## [1.2.0]
 
 ### Highlights
